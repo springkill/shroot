@@ -10,6 +10,8 @@
 #include "interception.h"
 #include "linux_abi.h"
 #include "process_access.h"
+#include "proc_paths.h"
+#include "process_image_view.h"
 #include "process_limits.h"
 #include "queue_signal.h"
 #include "supervisor_actors.h"
@@ -23,6 +25,7 @@
 #include "task_status.h"
 #include "user_namespace.h"
 #include <stdlib.h>
+#include <sys/uio.h>
 #include <sys/prctl.h>
 
 static int process_limit_capture(struct thread *t,struct thread *target);
@@ -165,9 +168,29 @@ int process_limit_call(struct thread *t,const struct seccomp_data *call,struct u
     return 0;
 }
 
+/* Linux saved the bootstrap's vector at exec. The guest observes the vector its
+ * image entered with, the same snapshot /proc/self/auxv publishes. */
+static long guest_auxv(const struct thread *t,const struct seccomp_data *call) {
+    if (call->args[3] || call->args[4]) return -EINVAL;
+    void *bytes=NULL;
+    ssize_t size=md_process_image_snapshot(t->pid,t->image.process_image,-1,MD_PROC_AUXV,&bytes);
+    if (size<0) return size;
+    size_t count=call->args[2]<(size_t)size ? (size_t)call->args[2] : (size_t)size;
+    long result=size;
+    if (count) {
+        struct iovec local={bytes,count},remote={(void *)(uintptr_t)call->args[1],count};
+        if (process_vm_writev(t->pid,&local,1,&remote,1,0)!=(ssize_t)count) result=-EFAULT;
+    }
+    free(bytes);
+    return result;
+}
+
 int identity_call(struct thread *t,const struct seccomp_data *call,struct user_pt_regs *r, unsigned long cookie) {
     if (call->instruction_pointer == RAW_GATE) return 0;
     long nr = call->nr, value;
+    if (t->entered && t->image.process_image && nr==SYS_prctl && (int)call->args[0]==MD_PR_GET_AUXV) {
+        return_value(t,r,guest_auxv(t,call)); return 1;
+    }
     if (t->entered && nr==SYS_prctl && call->args[0]==PR_GET_SECCOMP) {
         return_value(t,r,t->seccomp.guest_filter_count ? SECCOMP_MODE_FILTER : 0); return 1;
     }

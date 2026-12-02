@@ -86,6 +86,9 @@ backings, commits credentials, updates both live and proc-snapshot auxv, and
 enters the loader. Secure entry publishes logical dumpability at the same
 checkpoint. Neither entry needs a separate image-admission or entry notification;
 atomic descriptor publication, noexec, set-ID and application-filter checks remain.
+The kernel's saved vector still describes the bootstrap, so `PR_GET_AUXV`
+returns the proc snapshot through the identity owner on every host kernel;
+multicall programs that read `AT_EXECFN` from it see the guest invocation.
 Queued cancellation and task death also retire in-progress worker resources,
 without leaving temporary image FDs in a surviving CLONE_FILES peer.
 The native-root laboratory path retains its inherited-image handoff.

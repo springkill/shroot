@@ -92,6 +92,25 @@ static void *send_signals(void *ignored) {
     }
     return NULL;
 }
+/* Linux 6.4 PR_GET_AUXV reports the guest image's vector, like /proc/self/auxv. */
+static void check_prctl_auxv(void) {
+    unsigned long vector[128], proc[128];
+    long size = prctl(0x41555856, vector, sizeof(vector), 0, 0);
+    assert(size > 0 && (size_t)size <= sizeof(vector) && size % (2 * sizeof(*vector)) == 0);
+    int fd = open("/proc/self/auxv", O_RDONLY | O_CLOEXEC);
+    assert(fd >= 0);
+    ssize_t proc_size = read(fd, proc, sizeof(proc));
+    close(fd);
+    assert(proc_size == size && !memcmp(vector, proc, (size_t)size));
+    const char *execfn = NULL;
+    for (size_t i = 0; vector[i] != AT_NULL; i += 2)
+        if (vector[i] == AT_EXECFN) execfn = (const char *)vector[i + 1];
+    assert(execfn && execfn == (const char *)getauxval(AT_EXECFN));
+    unsigned long first = 0;
+    assert(prctl(0x41555856, &first, sizeof(first), 0, 0) == size && first == vector[0]);
+    errno = 0; assert(prctl(0x41555856, vector, sizeof(vector), 1, 0) == -1 && errno == EINVAL);
+    errno = 0; assert(prctl(0x41555856, (void *)1, sizeof(vector), 0, 0) == -1 && errno == EFAULT);
+}
 int main(int argc, char **argv) {
     assert(syscall(SYS_clone3, NULL, 0) == -1 && errno == EINVAL);
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -103,6 +122,7 @@ int main(int argc, char **argv) {
         assert(filters() == count && getpid() == pid);
         assert(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1);
         assert(!strcmp((const char *)getauxval(AT_EXECFN), "/usr/bin/md-exec-fixture"));
+        check_prctl_auxv();
         char path[4096];
         ssize_t size = readlink("/proc/self/exe", path, sizeof(path) - 1);
         assert(size > 0); path[size] = 0;
