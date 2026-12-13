@@ -82,6 +82,8 @@ A mapped-ownership image with nonempty User requires an explicit user override.
 The actual host identity remains that of the selected executor. On Android this
 may be an app UID or an authorized Shell identity. Kernel permissions and the
 host network namespace do not change. `inspect` includes the `guestUsers` policy.
+Run, exec and login start the guest with the caller's file-creation mask. The
+command itself writes the store with mask zero and explicit modes.
 Run, exec and login use the guest's `/etc/hostname`, or a stable instance name
 if that file supplies no valid hostname. `--hostname NAME` overrides the guest
 name for one launch. If the guest has an `/etc` directory but no `/etc/hosts`,

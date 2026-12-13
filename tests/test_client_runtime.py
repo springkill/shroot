@@ -102,6 +102,10 @@ def main():
                 subprocess.run(command + ['--env', 'PATH=/custom:/bin', '--path-prefix', '/integration',
                                          '--', '/bin/client-guest', 'path', '/integration:/custom:/bin'],
                                check=True, timeout=wall(30))
+            # The command zeroes its own mask for store writes; guests keep the caller's.
+            for command in ([*cli, 'exec', str(instance)], [str(runtime / 'libshroot_guest_run.so'), '--store', str(instance)]):
+                subprocess.run(command + ['--', '/bin/client-guest', 'umask'], check=True, timeout=wall(30),
+                               preexec_fn=lambda: os.umask(0o027))
             for parent in ('1', '0', '-1', 'invalid', '2147483648'):
                 result = subprocess.run(cli + ['--parent-pid', parent, 'format'], capture_output=True, timeout=wall(10))
                 assert result.returncode == 125, result
