@@ -1,8 +1,11 @@
 #ifndef MD_IMAGE_LAUNCH_H
 #define MD_IMAGE_LAUNCH_H
 #include <stddef.h>
+#include <sys/types.h>
 enum md_image_command { MD_IMAGE_RUN, MD_IMAGE_EXEC, MD_IMAGE_LOGIN };
 int md_image_launch(enum md_image_command, int argc, char **argv);
+/* The command works with a zero mask; launches restore the caller's mask. */
+void md_image_launch_caller_umask(mode_t);
 int md_image_inspect(const char *);
 struct md_filesystem;
 struct md_identity;

@@ -38,7 +38,8 @@ static int execute(int argc, char **argv) {
         unsetenv("SHROOT_IMAGE_OWNER_PID");
     }
     if (!md_launch_identity(getuid(),geteuid(),getgid(),getegid())) return -EACCES;
-    umask(0);
+    /* Store writes carry explicit modes; launched guests keep the caller's mask. */
+    md_image_launch_caller_umask(umask(0));
     const char *reference = NULL, *pool = NULL, *blobs = NULL;
     int r = -EINVAL;
     if (argc >= 3 && !strcmp(argv[1], "library")) return md_library_command(argc-2,argv+2);

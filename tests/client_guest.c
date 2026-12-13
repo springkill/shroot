@@ -338,6 +338,25 @@ int main(int argc, char **argv) {
         if (fstat(direct,&after) || after.st_nlink || close(direct)) return 39;
         return close(fd) || close(dir);
     }
+    if (argc == 2 && !strcmp(argv[1], "umask")) {
+        mode_t inherited = umask(022);
+        if (inherited != 027) return 30;
+        umask(inherited);
+        char path[] = "/tmp/client-umask-XXXXXX";
+        int fd = mkstemp(path);
+        if (fd < 0) return 31;
+        if (close(fd) || unlink(path)) return 32;
+        fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
+        struct stat file;
+        int failed = fd < 0 || fstat(fd, &file) || (file.st_mode & 07777) != 0640;
+        if (fd >= 0) close(fd);
+        if (unlink(path) || failed) return 33;
+        if (mkdir(path, 0777) || stat(path, &file)) return 34;
+        failed = (file.st_mode & 07777) != 0750;
+        if (rmdir(path) || failed) return 35;
+        puts("PASS guest umask: inherited caller mask applies to creation");
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "limits")) {
         struct rlimit limit;
         if (getrlimit(RLIMIT_NOFILE, &limit) || limit.rlim_cur != 128 || limit.rlim_max != 4096) return 20;

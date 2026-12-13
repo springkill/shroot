@@ -18,8 +18,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+
+static mode_t caller_umask;
+void md_image_launch_caller_umask(mode_t mask) { caller_umask = mask & 0777; }
 
 static int config(struct md_inode_store *s, char **json) {
     int fd = openat(s->lifetime->root, "image-config.json", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -308,7 +312,11 @@ int md_image_launch(enum md_image_command kind, int argc, char **argv) {
         launch[start] = executable;
         /* The ordinary launch guardian owns the process tree and cancellation. */
         md_fs_mounts_close(&fs); md_fs_storage_close(&storage); md_inode_store_close(s); s = NULL;
+        /* The guest inherits the caller's creation mask; the supervisor zeroes
+         * only its own after forking it. */
+        umask(caller_umask);
         execv(runner, launch); r = -errno;
+        umask(0);
     }
     free(launch); free(json); free(cwd);
     if (search_env) munmap(search_env, strlen(search_env) + 1);
