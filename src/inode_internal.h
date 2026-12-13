@@ -22,6 +22,11 @@ struct md_inode_boundary {
 
 #define MDI_ROOT "00000000000000000000000000000000"
 #define MDI_SOURCES 256
+/* Durable allocation inventory. Directory and symlink-carrier refills grow
+ * further because one objects-directory barrier covers the whole batch and
+ * claims need no data IO. */
+enum { MDI_RESERVE_INITIAL = 2, MDI_RESERVE_BATCH = 32, MDI_DIRECTORY_RESERVE_BATCH = 256,
+    MDI_RESERVE_FRESH = MDI_DIRECTORY_RESERVE_BATCH };
 struct md_inode_lifetime {
     atomic_uint refs;
     int root, temporary;
@@ -41,6 +46,7 @@ enum mdi_query { MDI_NODE, MDI_FD, MDI_LOOKUP, MDI_DIRECTORY_NAME, MDI_READDIR,
     MDI_EVENT_END, MDI_EVENT_SCAN, MDI_EVENT_BIRTH, MDI_EVENT_NAMES, MDI_BACKING_OBJECT, MDI_FILE_PATH, MDI_ACL,
     MDI_OVERLAY_LINK, MDI_OVERLAY_NATIVE_NAME, MDI_DATA_VERSION, MDI_ADD_NAME, MDI_DELETE_NAME, MDI_REPARENT,
     MDI_EMPTY, MDI_CREATE_OBJECT, MDI_METADATA, MDI_RESERVE_FIRST, MDI_RESERVE_ADD, MDI_RESERVE_TAKE,
+    MDI_LINK_TARGET, MDI_LINK_TARGET_ADD,
     MDI_DENTRY_CAPTURE, MDI_DENTRY_PATH, MDI_DENTRY_BIRTH,
     MDI_SUPER_READONLY, MDI_OVERLAY_READONLY, MDI_QUERY_COUNT };
 struct mdi_read_cache;
@@ -93,7 +99,10 @@ struct md_inode_store {
     int write_transaction;
     int sync_requested;
     unsigned directory_sync_batch;
-    unsigned reserve_batch;
+    unsigned reserve_batch, directory_reserve_batch, symlink_reserve_batch;
+    /* Inventory refilled by this connection; it is known to be pristine. */
+    char reserve_fresh[MDI_RESERVE_FRESH][33];
+    unsigned reserve_fresh_count;
     struct mdi_read_cache *read_cache;
     struct mdi_path_cache *path_cache;
     int cache_checked;
@@ -201,10 +210,15 @@ int mdi_checkpoint(struct md_inode_store *);
  * directory is deferred; end must succeed before the caller commits. */
 int mdi_sync_batch_begin(struct md_inode_store *);
 int mdi_sync_batch_end(struct md_inode_store *,int result);
-enum { MDI_RESERVE_INITIAL = 2, MDI_RESERVE_BATCH = 32 };
 /* Claims one durable, previously unpublished physical file in this transaction.
  * No live backing is recycled. The caller still syncs its final attributes. */
 int mdi_reserve_file(struct md_inode_store *, char id[33], int flags, mode_t mode);
+/* Claims one durable, empty, previously unpublished physical directory in this
+ * transaction. Its entry is already durable, so publication needs no barrier. */
+int mdi_reserve_directory(struct md_inode_store *, char id[33]);
+/* Claims an empty regular carrier for a new symlink. Its catalogue row must
+ * add the target in the same transaction. */
+int mdi_reserve_symlink(struct md_inode_store *, char id[33]);
 int mdi_begin(struct md_inode_store *, int write);
 /* Runtime custody only: no guest inode, name, attribute or content changes.
  * Channel lifetime remains writable on readonly guest mounts/superblocks. */
@@ -228,7 +242,17 @@ int mdi_lookup(struct md_inode_store *, const struct mdi_node *parent, const cha
 int mdi_catalogue_lookup(struct md_inode_store *, const char *parent, const char *, struct mdi_node *);
 int mdi_stat(struct md_inode_store *, const struct mdi_node *, struct stat *);
 ssize_t mdi_readlink(struct md_inode_store *,const struct mdi_node *,char *,size_t,int empty);
+/* A symlink carrier is an empty regular backing; its target is catalogued and
+ * rdev holds the target length. Native symlink backings have rdev zero. */
+static inline int mdi_link_carrier(const struct mdi_node *node) { return node->kind==S_IFLNK && node->rdev; }
+/* readlink(2) semantics for a catalogued symlink of the store owning node. */
+ssize_t mdi_link_target(struct md_inode_store *,const struct mdi_node *,char *,size_t);
+/* Replaces every carrier with a native symlink, for shared-source sealing. The
+ * caller unlinks the returned carriers only after committing. */
+int mdi_link_materialize(struct md_inode_store *,char (**retired)[33],size_t *count);
 void mdi_stat_project(const struct mdi_node *, struct stat *);
+/* File type, size and rdev projection shared by backing and logical stat. */
+void mdi_stat_project_type(const struct mdi_node *, struct stat *);
 int mdi_backing_stat(struct md_inode_store *, const struct mdi_node *, struct stat *);
 int mdi_backing_fstat(const struct mdi_node *, int, struct stat *);
 int mdi_fstat(struct md_inode_store *, int, struct mdi_node *, struct stat *);

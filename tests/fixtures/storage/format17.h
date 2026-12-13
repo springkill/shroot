@@ -138,6 +138,17 @@ static const char format17_revision6[] =
         "value BLOB CHECK(length(value)<=65536),PRIMARY KEY(identity,name)) STRICT;"
     "UPDATE properties SET value=6 WHERE key='schema-revision';";
 
+static const char format17_revision7[] =
+    "ALTER TABLE allocation_reserve ADD COLUMN kind INTEGER NOT NULL DEFAULT 32768 "
+        "CHECK(kind IN (32768,16384,40960));"
+    "CREATE TABLE symlink_targets(object TEXT PRIMARY KEY REFERENCES objects ON DELETE CASCADE,"
+        "target BLOB NOT NULL CHECK(length(target) BETWEEN 1 AND 4095)) STRICT;"
+    "CREATE TRIGGER symlink_target_added AFTER INSERT ON symlink_targets BEGIN "
+        "UPDATE objects SET rdev=length(NEW.target) WHERE object=NEW.object; END;"
+    "CREATE TRIGGER symlink_target_removed AFTER DELETE ON symlink_targets BEGIN "
+        "UPDATE objects SET rdev=0 WHERE object=OLD.object; END;"
+    "UPDATE properties SET value=7 WHERE key='schema-revision';";
+
 /* SLF2, uid=42, gid=43, mode=06750, empty ACL/capability payloads. */
 static const unsigned char format17_native_metadata[] = {
     0x53,0x4c,0x46,0x32, 42,0,0,0, 43,0,0,0, 0xe8,0x0d,0,0, 0,0,0,0, 0,0,0,0

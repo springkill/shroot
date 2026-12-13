@@ -124,6 +124,9 @@ static void historical(const char *path,int revision,struct stat *file) {
     int fd=openat(objects,file_id,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600); assert(fd>=0);
     assert(write(fd,"contents",8)==8 && !fstat(fd,file)); close(fd);
     struct stat directory; assert(!fstatat(objects,root_id,&directory,0));
+    /* Inventory durable before revision 7 remains regular-file inventory. */
+    fd=openat(objects,"22222222222222222222222222222222",O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    assert(fd>=0); close(fd);
     if (revision>=2) {
         int parent=openat(objects,root_id,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(parent>=0);
         fd=openat(parent,"native",O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600); assert(fd>=0);
@@ -141,6 +144,7 @@ static void historical(const char *path,int revision,struct stat *file) {
     if (revision>=4) assert(sqlite3_exec(db,format17_revision4,NULL,NULL,NULL)==SQLITE_OK);
     if (revision>=5) assert(sqlite3_exec(db,format17_revision5,NULL,NULL,NULL)==SQLITE_OK);
     if (revision>=6) assert(sqlite3_exec(db,format17_revision6,NULL,NULL,NULL)==SQLITE_OK);
+    if (revision>=7) assert(sqlite3_exec(db,format17_revision7,NULL,NULL,NULL)==SQLITE_OK);
     sqlite3_stmt *q=NULL;
     assert(sqlite3_prepare_v2(db,"INSERT INTO objects(object,kind,device,inode,parent,backing,logical_inode,logical_device,scope,mode) "
         "VALUES(?1,?2,?3,?4,?5,?1,?4,?3,?6,?7)",-1,&q,NULL)==SQLITE_OK);
@@ -159,7 +163,8 @@ static void historical(const char *path,int revision,struct stat *file) {
     assert(sqlite3_finalize(q)==SQLITE_OK);
     assert(sqlite3_exec(db,"INSERT INTO inode_views(scope,kind) VALUES('00000000000000000000000000000000',0);"
         "INSERT INTO names(parent,name,object) VALUES('00000000000000000000000000000000',x'66696c65','11111111111111111111111111111111'),"
-        "('00000000000000000000000000000000',x'616c696173','11111111111111111111111111111111');COMMIT",NULL,NULL,NULL)==SQLITE_OK);
+        "('00000000000000000000000000000000',x'616c696173','11111111111111111111111111111111');"
+        "INSERT INTO allocation_reserve(backing) VALUES('22222222222222222222222222222222');COMMIT",NULL,NULL,NULL)==SQLITE_OK);
     assert(sqlite3_close(db)==SQLITE_OK); close(objects); close(root);
 }
 static void native_value(struct md_inode_store *s) {
@@ -196,6 +201,7 @@ static void baseline(const char *path,int revision,struct md_inode_store *fresh)
     assert(scalar(s,"SELECT value FROM properties WHERE key='schema-revision'")==md_inode_store_revision());
     assert(scalar(s,"SELECT count(*) FROM native_publication")==0);
     same_schema(fresh->db,s->db);
+    assert(scalar(s,"SELECT kind FROM allocation_reserve WHERE backing='22222222222222222222222222222222'")==S_IFREG);
     if (revision>=2) native_value(s);
     md_inode_store_close(s);
     printf("PASS frozen format-17 revision-%d: contents, identities and fresh/upgraded schema equivalence\n",revision);
@@ -406,7 +412,7 @@ int main(int argc,char **argv) {
     char path[PATH_MAX];
     snprintf(path,sizeof(path),"%s/fresh",argv[1]); initialize(path);
     struct md_inode_store *fresh=NULL; assert(!md_inode_store_open(path,0,&fresh));
-    for (int revision=1;revision<=6;++revision) {
+    for (int revision=1;revision<=7;++revision) {
         snprintf(path,sizeof(path),"%s/revision-%d",argv[1],revision); baseline(path,revision,fresh);
     }
     md_inode_store_close(fresh);

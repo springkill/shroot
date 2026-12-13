@@ -161,8 +161,8 @@ static int promote(struct md_inode_store *s,const char *id,struct mdi_node *uppe
                 || node.kind==S_IFCHR || node.kind==S_IFBLK) {
             char target[PATH_MAX];
             if (node.kind==S_IFLNK) {
-                ssize_t n=readlinkat(s->objects,node.backing,target,sizeof(target));
-                if (n<0) r=-errno;
+                ssize_t n=mdi_link_target(s,&node,target,sizeof(target));
+                if (n<0) r=(int)n;
                 else if ((size_t)n==sizeof(target)) r=-ENAMETOOLONG;
                 else target[n]=0;
             }

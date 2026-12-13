@@ -301,7 +301,10 @@ int md_inode_store_seal(struct md_inode_store *s) {
     if (s->readonly) return 0;
     int r = mdi_begin(s, 1);
     if (r) return r;
+    char (*carriers)[33]=NULL;
+    size_t retired=0;
     r=mdi_leaf_materialize(s);
+    if (!r) r=mdi_link_materialize(s,&carriers,&retired);
     if (!r) r=mdi_views_collect(s);
     if (!r) r=mdi_views_busy(s);
     if (!r && !s->lifetime->temporary && syncfs(s->objects)) r=-errno;
@@ -309,6 +312,9 @@ int md_inode_store_seal(struct md_inode_store *s) {
     s->sync_requested=1;
     r = mdi_commit(s, r);
     if (!r) s->readonly = 1;
+    /* Untracked after commit; a failed unlink leaves work for maintenance. */
+    for (size_t i=0;!r && i<retired;++i) (void)unlinkat(s->objects,carriers[i],0);
+    free(carriers);
     return r;
 }
 int md_inode_reopen(struct md_inode_store *s, int original, int flags, int mutable) {

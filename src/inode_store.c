@@ -8,7 +8,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/inotify.h>
 #include <string.h>
 #include <unistd.h>
@@ -98,6 +100,8 @@ int md_inode_mkfifo(struct md_inode_store *s, int dirfd, const char *path, mode_
     return create_node(s, dirfd, path, S_IFIFO, mode, NULL, 0,NULL);
 }
 int mdi_device_number(struct md_inode_store *s,struct mdi_node *node,dev_t device) {
+    /* A copied symlink's rdev is its own carrier length, not a device. */
+    if (node->kind==S_IFLNK) return 0;
     if (node->kind!=S_IFCHR && node->kind!=S_IFBLK) return device ? -EINVAL : 0;
     sqlite3_stmt *q=NULL;
     int r=mdi_prepare(s,"UPDATE objects SET rdev=?1 WHERE object=?2",&q);
@@ -129,10 +133,107 @@ ssize_t mdi_readlink(struct md_inode_store *s,const struct mdi_node *node,char *
     if (!out) return -EFAULT;
     if (!size) return -EINVAL;
     if (node->kind!=S_IFLNK) return empty ? -ENOENT : -EINVAL;
-    int directory=mdi_backing_directory(s,node);
-    if (directory<0) return directory;
-    ssize_t n=readlinkat(directory,node->backing,out,size);
-    return n<0 ? -errno : n;
+    return mdi_link_target(s,node,out,size);
+}
+ssize_t mdi_link_target(struct md_inode_store *s,const struct mdi_node *node,char *out,size_t size) {
+    if (node->kind!=S_IFLNK) return -EINVAL;
+    if (!mdi_link_carrier(node)) {
+        int directory=mdi_backing_directory(s,node);
+        if (directory<0) return directory;
+        ssize_t n=readlinkat(directory,node->backing,out,size);
+        return n<0 ? -errno : n;
+    }
+    /* Shared sources are sealed, and sealing materializes every carrier. */
+    if (node->source) return -EIO;
+    sqlite3_stmt *q=NULL;
+    int r=mdi_query_acquire(s,MDI_LINK_TARGET,&q);
+    ssize_t n=0;
+    if (!r) r=mdi_bind_id(q,1,node->id);
+    if (!r) {
+        int rc=mdi_step(s,q);
+        if (rc==SQLITE_DONE) r=-EIO;
+        else if (rc!=SQLITE_ROW) r=mdi_sql_failure(rc);
+        else {
+            int bytes=sqlite3_column_bytes(q,0);
+            const void *value=sqlite3_column_blob(q,0);
+            if (bytes<1 || (dev_t)bytes!=node->rdev || !value || memchr(value,0,(size_t)bytes)) r=-EIO;
+            else { n=(size_t)bytes<size ? bytes : (ssize_t)size; memcpy(out,value,(size_t)n); }
+        }
+    }
+    r=mdi_query_release(q,r);
+    return r ? r : n;
+}
+struct link_replacement { char object[33], carrier[33], backing[33]; struct stat st; };
+int mdi_link_materialize(struct md_inode_store *s,char (**retired)[33],size_t *count) {
+    *retired=NULL; *count=0;
+    struct link_replacement *items=NULL;
+    size_t used=0,capacity=0;
+    sqlite3_stmt *q=NULL;
+    int r=mdi_prepare(s,"SELECT object FROM symlink_targets",&q);
+    while (!r) {
+        int rc=mdi_step(s,q);
+        if (rc==SQLITE_DONE) break;
+        if (rc!=SQLITE_ROW) { r=mdi_sql_failure(rc); break; }
+        if (used==capacity) {
+            size_t next=capacity ? capacity*2 : 64;
+            struct link_replacement *grown=realloc(items,next*sizeof(*items));
+            if (!grown) { r=-ENOMEM; break; }
+            items=grown; capacity=next;
+        }
+        struct link_replacement *item=&items[used];
+        struct mdi_node node;
+        char target[PATH_MAX];
+        struct stat carrier;
+        r=mdi_node(s,(const char *)sqlite3_column_text(q,0),&node);
+        if (!r && (!mdi_link_carrier(&node) || node.source)) r=-EIO;
+        ssize_t n=r ? 0 : mdi_link_target(s,&node,target,sizeof(target)-1);
+        if (n<0) r=(int)n;
+        if (!r) target[n]=0;
+        if (!r) r=mdi_backing_stat(s,&node,&carrier);
+        if (!r) r=mdi_random_id(item->backing);
+        if (!r && symlinkat(target,s->objects,item->backing)) r=-errno;
+        if (!r) {
+            /* Unpublished until the row below commits; maintenance collects
+             * an interrupted replacement. */
+            struct timespec times[2]={carrier.st_atim,carrier.st_mtim};
+            if (utimensat(s->objects,item->backing,times,AT_SYMLINK_NOFOLLOW)
+                    || fstatat(s->objects,item->backing,&item->st,AT_SYMLINK_NOFOLLOW)) r=-errno;
+        }
+        if (!r) { memcpy(item->object,node.id,33); memcpy(item->carrier,node.backing,33); ++used; }
+    }
+    sqlite3_finalize(q); q=NULL;
+    if (!r && used) r=mdi_sync(s,s->objects);
+    if (!r && used) r=mdi_prepare(s,"UPDATE objects SET backing=?1,device=?2,inode=?3 WHERE object=?4",&q);
+    for (size_t i=0;!r && i<used;++i) {
+        r=mdi_bind_id(q,1,items[i].backing);
+        if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,2,(sqlite3_int64)items[i].st.st_dev));
+        if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,3,(sqlite3_int64)items[i].st.st_ino));
+        if (!r) r=mdi_bind_id(q,4,items[i].object);
+        if (!r) r=mdi_sql_error(mdi_step(s,q));
+        int reset=mdi_sql_error(sqlite3_reset(q));
+        if (!r) r=reset;
+    }
+    sqlite3_finalize(q); q=NULL;
+    /* The carrier no longer identifies its object. Deleting the targets resets
+     * rdev through the catalogue trigger. */
+    if (!r && used) r=mdi_prepare(s,"DELETE FROM backings WHERE backing=?1 AND source=0",&q);
+    for (size_t i=0;!r && i<used;++i) {
+        r=mdi_bind_id(q,1,items[i].carrier);
+        if (!r) r=mdi_sql_error(mdi_step(s,q));
+        int reset=mdi_sql_error(sqlite3_reset(q));
+        if (!r) r=reset;
+    }
+    sqlite3_finalize(q);
+    if (!r && used) r=mdi_sql(s,"DELETE FROM symlink_targets");
+    if (!r && used) {
+        *retired=malloc(used*sizeof(**retired));
+        if (*retired) {
+            for (size_t i=0;i<used;++i) memcpy((*retired)[i],items[i].carrier,33);
+            *count=used;
+        }
+    }
+    free(items);
+    return r;
 }
 ssize_t md_inode_readlink(struct md_inode_store *s, int dirfd, const char *path, char *out, size_t size) {
     if (!out) return -EFAULT;

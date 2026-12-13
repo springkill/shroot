@@ -445,10 +445,7 @@ component_complete:
             char target[PATH_MAX];
             ssize_t n;
             if (next.logical) {
-                int directory=mdi_backing_directory(walk.scope.store,&next.node);
-                if (directory<0) { point_close(&next); r=directory; break; }
-                n=readlinkat(directory,next.node.backing,target,sizeof(target));
-                if (n<0) n=-errno;
+                n=mdi_link_target(walk.scope.store,&next.node,target,sizeof(target));
             } else if (next_mount->backing==MD_MOUNT_PROC)
                 n=md_procfs_readlink(fs,next_mount,next.fd,target,sizeof(target));
             else {
