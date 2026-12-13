@@ -2,6 +2,7 @@
 #include "inode_internal.h"
 #include "inode_native.h"
 #include "inode_watch.h"
+#include "directory_record.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -188,11 +189,92 @@ static void reserve_failures(const char *path) {
     md_inode_store_close(s);
     puts("PASS reserve failures, batched directory sync, clean directory watch events and exclusive orphan cleanup");
 }
+static void watch_names(struct md_inode_store *s,int reader,int wd,const char *const *names,unsigned count) {
+    assert(!md_inode_watch_pump(s));
+    char events[4096]; ssize_t size=md_inode_watch_read(s,reader,events,sizeof(events),NULL,NULL);
+    assert(size>0);
+    unsigned created[8]={0};
+    for (ssize_t i=0;i<size;) {
+        struct inotify_event *event=(void *)(events+i);
+        assert(event->wd==wd && !(event->mask&(IN_MODIFY|IN_ATTRIB)));
+        unsigned j=0;
+        while (j<count && strcmp(event->name,names[j])) ++j;
+        assert(j<count && (event->mask&IN_CREATE));
+        ++created[j]; i+=sizeof(*event)+event->len;
+    }
+    for (unsigned j=0;j<count;++j) assert(created[j]==1);
+}
+static void inventory(const char *path) {
+    struct md_inode_store *s;
+    assert(!md_inode_store_open(path,1,&s));
+    s->identity=&identity;
+    struct md_inode_statistics stats={0}; md_inode_measure(s,&stats);
+    /* Directory and carrier inventories each need one barrier per refill, and
+     * their claims none. */
+    unsigned refills=0;
+    for (unsigned i=0;i<MDI_RESERVE_INITIAL+1;++i) {
+        char name[32]; snprintf(name,sizeof(name),"dir-%u",i);
+        assert(!md_inode_mkdir(s,-1,name,0755));
+        snprintf(name,sizeof(name),"link-%u",i);
+        assert(!md_inode_symlink(s,"dir-0/target",-1,name));
+    }
+    refills=4; assert(stats.sync_directory.calls==refills);
+    assert(scalar(s,"SELECT count(*) FROM allocation_reserve WHERE kind=16384")==2*MDI_RESERVE_INITIAL-1);
+    assert(scalar(s,"SELECT count(*) FROM allocation_reserve WHERE kind=40960")==2*MDI_RESERVE_INITIAL-1);
+    assert(scalar(s,"SELECT count(*) FROM symlink_targets")==MDI_RESERVE_INITIAL+1);
+    /* A carrier is a symlink to every logical observer. */
+    struct stat st;
+    assert(!md_inode_stat(s,-1,"link-0",AT_SYMLINK_NOFOLLOW,&st));
+    assert(S_ISLNK(st.st_mode) && st.st_size==12 && !st.st_blocks && !st.st_rdev && st.st_nlink==1);
+    char target[64]={0};
+    assert(md_inode_readlink(s,-1,"link-0",target,sizeof(target))==12 && !strcmp(target,"dir-0/target"));
+    memset(target,0,sizeof(target));
+    assert(md_inode_readlink(s,-1,"link-0",target,5)==5 && !strcmp(target,"dir-0"));
+    int file=md_inode_create(s,-1,"dir-0/target",0600); assert(file>=0);
+    assert(write(file,"through",7)==7); close(file);
+    assert(!md_inode_stat(s,-1,"link-1",0,&st) && S_ISREG(st.st_mode) && st.st_size==7);
+    assert(md_inode_stat(s,-1,"link-1/",0,&st)==-ENOTDIR);
+    int opath=md_inode_open(s,-1,"link-0",O_PATH|O_NOFOLLOW,0); assert(opath>=0);
+    assert(!md_inode_fstat(s,opath,&st) && S_ISLNK(st.st_mode) && st.st_size==12);
+    memset(target,0,sizeof(target));
+    assert(md_inode_readlink(s,opath,"",target,sizeof(target))==12 && !strcmp(target,"dir-0/target"));
+    assert(md_inode_open(s,-1,"link-0",O_RDONLY|O_NOFOLLOW,0)==-ELOOP);
+    close(opath);
+    /* Hardlinks and renames keep the catalogued target; unlink retires it. */
+    assert(!md_inode_link(s,-1,"link-0",-1,"link-alias",0));
+    assert(!md_inode_rename(s,-1,"link-alias",-1,"dir-1/moved",0));
+    memset(target,0,sizeof(target));
+    assert(md_inode_readlink(s,-1,"dir-1/moved",target,sizeof(target))==12 && !strcmp(target,"dir-0/target"));
+    assert(!md_inode_unlink(s,-1,"dir-1/moved",0) && !md_inode_unlink(s,-1,"link-0",0));
+    assert(!md_inode_unlink(s,-1,"link-2",0));
+    assert(!md_inode_sync(s,-1,MD_INODE_SYNC_FILESYSTEM));
+    /* Claims stamp times and reset directories before the catalogue birth;
+     * watchers receive only the guest creation. */
+    int reader=md_inode_watch_create(s,IN_NONBLOCK); assert(reader>=0);
+    int root=md_inode_open(s,-1,"/",O_PATH|O_DIRECTORY,0); assert(root>=0);
+    int wd=md_inode_watch_add(s,reader,root,IN_ALL_EVENTS); assert(wd>0);
+    unsigned before=stats.sync_directory.calls;
+    assert(!md_inode_mkdir(s,-1,"watched-dir",0755));
+    assert(!md_inode_symlink(s,"watched-dir",-1,"watched-link"));
+    assert(stats.sync_directory.calls==before);
+    static const char *const watched[]={"watched-dir","watched-link"};
+    watch_names(s,reader,wd,watched,2);
+    close(root); close(reader); assert(!md_inode_watch_pump(s));
+    audit(s); md_inode_store_close(s);
+    assert(!md_inode_store_open(path,0,&s)); audit(s);
+    memset(target,0,sizeof(target));
+    assert(md_inode_readlink(s,-1,"watched-link",target,sizeof(target))==11 && !strcmp(target,"watched-dir"));
+    md_inode_store_close(s);
+    puts("PASS directory and symlink-carrier inventory: batched barriers, symlink projection, links, renames and clean watch events");
+}
 static void recovery(const char *path,int durable) {
     struct md_inode_store *s;
     assert(!md_inode_store_open(path,1,&s));
     s->identity=&identity;
     int fd=md_inode_create(s,-1,"base",0600); assert(fd>=0); close(fd);
+    /* Leaves one durable directory and carrier for the lost claims below. */
+    assert(!md_inode_mkdir(s,-1,"base-dir",0755));
+    assert(!md_inode_symlink(s,"base",-1,"base-link"));
     assert(!md_inode_sync(s,-1,MD_INODE_SYNC_FILESYSTEM));
     md_inode_store_close(s);
     int directory=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(directory>=0);
@@ -208,6 +290,10 @@ static void recovery(const char *path,int durable) {
         assert(!md_inode_link(s,-1,"pending",-1,"alias",0));
         assert(!md_inode_rename(s,-1,"pending",-1,"renamed",0));
         assert(!md_inode_unlink(s,-1,"base",0));
+        assert(!md_inode_mkdir(s,-1,"pending-dir",0755));
+        int leaf=md_inode_create(s,-1,"pending-dir/leaf",0600); assert(leaf>=0);
+        assert(write(leaf,"lost",4)==4); close(leaf);
+        assert(!md_inode_symlink(s,"lost-target",-1,"pending-link"));
         if (durable) assert(!md_inode_sync(s,fd,MD_INODE_SYNC_DATA));
         /* No SQLite close/checkpoint. This process-death boundary also leaves
          * native bodies for the modeled loss of the uncheckpointed WAL below. */
@@ -225,13 +311,32 @@ static void recovery(const char *path,int durable) {
         assert(md_inode_stat(s,-1,"base",0,&st)==-ENOENT);
         assert(!md_inode_stat(s,-1,"renamed",0,&st) && st.st_nlink==2 && st.st_size==12);
         assert(!md_inode_stat(s,-1,"alias",0,&st) && st.st_nlink==2);
+        char target[32]={0};
+        assert(md_inode_readlink(s,-1,"pending-link",target,sizeof(target))==11 && !strcmp(target,"lost-target"));
+        assert(!md_inode_stat(s,-1,"pending-dir/leaf",0,&st) && st.st_size==4);
     } else {
         assert(!md_inode_stat(s,-1,"base",0,&st));
         assert(md_inode_stat(s,-1,"renamed",0,&st)==-ENOENT);
         fd=md_inode_create(s,-1,"fresh",0640); assert(fd>=0);
         assert(!md_inode_fstat(s,fd,&st) && !st.st_size && (st.st_mode&0777)==0640);
         char value[8]; assert(fgetxattr(fd,"user.previous",value,sizeof(value))<0 && errno==ENODATA);
-        close(fd); audit(s);
+        close(fd);
+        /* The lost claims return to their inventory; reissue starts empty. */
+        assert(md_inode_stat(s,-1,"pending-dir",0,&st)==-ENOENT);
+        assert(!md_inode_mkdir(s,-1,"fresh-dir",0700));
+        int dir=md_inode_open(s,-1,"fresh-dir",O_RDONLY|O_DIRECTORY,0); assert(dir>=0);
+        char entries[4096]; ssize_t n=md_inode_getdents(s,dir,entries,sizeof(entries));
+        unsigned count=0;
+        for (ssize_t i=0;i<n;) { struct md_directory_entry *e=(void *)(entries+i); ++count; i+=e->size; }
+        assert(n>0 && count==2 && md_inode_getdents(s,dir,entries,sizeof(entries))==0);
+        close(dir);
+        assert(!md_inode_stat(s,-1,"fresh-dir",0,&st) && (st.st_mode&07777)==0700);
+        assert(!md_inode_symlink(s,"fresh-target",-1,"fresh-link"));
+        char target[32]={0};
+        assert(md_inode_readlink(s,-1,"fresh-link",target,sizeof(target))==12 && !strcmp(target,"fresh-target"));
+        assert(!md_inode_stat(s,-1,"fresh-link",AT_SYMLINK_NOFOLLOW,&st) && st.st_size==12);
+        assert(!scalar(s,"SELECT count(*) FROM allocation_reserve WHERE kind!=32768"));
+        audit(s);
     }
     md_inode_store_close(s);
 }
@@ -273,10 +378,20 @@ static void snapshot(const char *source,const char *target) {
     int fd=md_inode_create(a,-1,"image",0600); assert(fd>=0);
     assert(write(fd,"image",5)==5); close(fd);
     assert(scalar(a,"SELECT count(*) FROM allocation_reserve")==MDI_RESERVE_INITIAL-1);
+    assert(!md_inode_symlink(a,"image",-1,"image-link"));
+    assert(scalar(a,"SELECT count(*) FROM symlink_targets")==1);
     assert(!md_inode_store_seal(a));
+    /* Sealed sources hold native symlinks only, and no retired carrier. */
+    assert(!scalar(a,"SELECT count(*) FROM symlink_targets"));
+    assert(!scalar(a,"SELECT count(*) FROM objects WHERE kind=40960 AND rdev!=0"));
+    struct md_inode_audit report; assert(!md_inode_audit(a,&report) && !report.untracked);
+    char link[16]={0};
+    assert(md_inode_readlink(a,-1,"image-link",link,sizeof(link))==5 && !strcmp(link,"image"));
     assert(!md_inode_store_open(target,1,&b));
     assert(!md_inode_snapshot(a,b));
     assert(!scalar(b,"SELECT count(*) FROM allocation_reserve")); audit(b);
+    memset(link,0,sizeof(link));
+    assert(md_inode_readlink(b,-1,"image-link",link,sizeof(link))==5 && !strcmp(link,"image"));
     b->identity=&identity;
     fd=md_inode_create(b,-1,"new",0600); assert(fd>=0); close(fd);
     assert(!md_inode_sync(b,-1,MD_INODE_SYNC_FILESYSTEM)); audit(a); audit(b);
@@ -322,6 +437,7 @@ int main(int argc,char **argv) {
     snprintf(path,sizeof(path),"%s/barriers",argv[1]); barriers(path);
     snprintf(path,sizeof(path),"%s/batch",argv[1]); publication_batch(path);
     snprintf(path,sizeof(path),"%s/reserve",argv[1]); reserve_failures(path);
+    snprintf(path,sizeof(path),"%s/inventory",argv[1]); inventory(path);
     snprintf(path,sizeof(path),"%s/lost",argv[1]); recovery(path,0);
     snprintf(path,sizeof(path),"%s/durable",argv[1]); recovery(path,1);
     puts("PASS modeled WAL loss: reserved-body reset and durable hardlink/rename/unlink frontier (not a physical power-cut test)");

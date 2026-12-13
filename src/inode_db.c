@@ -357,9 +357,11 @@ int mdi_query_acquire(struct md_inode_store *s, enum mdi_query slot, sqlite3_stm
             "VALUES(?1,?2,?3,?4,?5,?1,?4,?3,?6,?7,?8,?9)",
         [MDI_METADATA] = "UPDATE objects SET uid=?1,gid=?2,mode=?3 WHERE object=?4 "
             "AND (uid!=?1 OR gid!=?2 OR mode!=?3)",
-        [MDI_RESERVE_FIRST] = "SELECT backing FROM allocation_reserve ORDER BY backing LIMIT 1",
-        [MDI_RESERVE_ADD] = "INSERT INTO allocation_reserve(backing) VALUES(?1)",
-        [MDI_RESERVE_TAKE] = "DELETE FROM allocation_reserve WHERE backing=?1"
+        [MDI_RESERVE_FIRST] = "SELECT backing FROM allocation_reserve WHERE kind=?1 ORDER BY backing LIMIT 1",
+        [MDI_RESERVE_ADD] = "INSERT INTO allocation_reserve(backing,kind) VALUES(?1,?2)",
+        [MDI_RESERVE_TAKE] = "DELETE FROM allocation_reserve WHERE backing=?1",
+        [MDI_LINK_TARGET] = "SELECT target FROM symlink_targets WHERE object=?1",
+        [MDI_LINK_TARGET_ADD] = "INSERT INTO symlink_targets(object,target) VALUES(?1,?2)"
     };
 #undef NODE_COLUMNS
     int result = 0;
@@ -513,14 +515,14 @@ int mdi_empty(struct md_inode_store *s, const struct mdi_node *node) {
     if (r==1) { int native=mdi_leaf_list(s,node,not_empty,NULL); r=native<0 ? native : !native; }
     return r;
 }
+/* Regular backings also carry special files and symlink carriers. */
+static mode_t backing_kind(const struct mdi_node *node) {
+    return node->kind == S_IFSOCK || node->kind == S_IFIFO || node->kind == S_IFCHR
+        || node->kind == S_IFBLK || mdi_link_carrier(node) ? S_IFREG : node->kind;
+}
 static int backing_identity(const struct mdi_node *node, struct stat *st) {
-    mode_t backing = node->kind == S_IFSOCK || node->kind == S_IFIFO
-        || node->kind == S_IFCHR || node->kind == S_IFBLK ? S_IFREG : node->kind;
-    if (st->st_dev != node->device || st->st_ino != node->inode || (st->st_mode & S_IFMT) != backing) return -EIO;
-    st->st_mode = (st->st_mode & ~S_IFMT) | node->kind;
-    if (node->kind == S_IFIFO || node->kind == S_IFCHR || node->kind == S_IFBLK)
-        st->st_size = st->st_blocks = 0;
-    st->st_rdev = node->rdev;
+    if (st->st_dev != node->device || st->st_ino != node->inode || (st->st_mode & S_IFMT) != backing_kind(node)) return -EIO;
+    mdi_stat_project_type(node,st);
     return 0;
 }
 int mdi_backing_fstat(const struct mdi_node *node,int fd,struct stat *st) {
@@ -537,9 +539,8 @@ int mdi_fd_membership(struct md_inode_store *s, int fd, struct mdi_node *node, i
     if (s->statistics) s->statistics->membership_queries++;
     int r = descriptor_node(s, &st, node);
     if (r==-EXDEV) r=mdi_leaf_descriptor(s,fd,&st,node);
-    if (!r && (st.st_mode & S_IFMT) != (node->kind == S_IFSOCK ? S_IFREG : node->kind)
-            && !((node->kind == S_IFIFO || node->kind == S_IFCHR || node->kind == S_IFBLK)
-                && S_ISREG(st.st_mode))) r = -EIO;
+    if (!r && (st.st_mode & S_IFMT) != backing_kind(node)
+            && ((st.st_mode & S_IFMT) != node->kind || node->kind == S_IFSOCK || mdi_link_carrier(node))) r = -EIO;
     if (!r) *attached = node->attached;
     return r;
 }
@@ -561,20 +562,23 @@ int mdi_fstat_origin(struct md_inode_store *s, int fd, struct mdi_node *node, st
             .acl_mask=acl};
     }
     if (r==-EXDEV) r=mdi_leaf_descriptor(s,fd,st,node);
-    if (!r && (st->st_mode & S_IFMT) != (node->kind == S_IFSOCK ? S_IFREG : node->kind)
-            && !((node->kind == S_IFIFO || node->kind == S_IFCHR || node->kind == S_IFBLK)
-                && S_ISREG(st->st_mode))) r = -EIO;
+    if (!r && (st->st_mode & S_IFMT) != backing_kind(node)
+            && ((st->st_mode & S_IFMT) != node->kind || node->kind == S_IFSOCK || mdi_link_carrier(node))) r = -EIO;
     if (!r) mdi_stat_project(node,st);
     return r;
 }
 int mdi_fstat(struct md_inode_store *s, int fd, struct mdi_node *node, struct stat *st) {
     return mdi_fstat_origin(s,fd,node,st,0);
 }
-void mdi_stat_project(const struct mdi_node *node,struct stat *st) {
+void mdi_stat_project_type(const struct mdi_node *node,struct stat *st) {
     st->st_mode = (st->st_mode & ~S_IFMT) | node->kind;
     if (node->kind == S_IFIFO || node->kind == S_IFCHR || node->kind == S_IFBLK)
         st->st_size = st->st_blocks = 0;
     st->st_rdev = node->rdev;
+    if (node->kind == S_IFLNK) { st->st_rdev = 0; if (node->rdev) { st->st_size = (off_t)node->rdev; st->st_blocks = 0; } }
+}
+void mdi_stat_project(const struct mdi_node *node,struct stat *st) {
+    mdi_stat_project_type(node,st);
     if (node->mode >= 0) { st->st_mode = node->kind | node->mode; st->st_uid = node->uid; st->st_gid = node->gid; }
     st->st_nlink = node->links; st->st_ino = node->logical_inode; st->st_dev = node->logical_device;
 }
@@ -655,8 +659,22 @@ static int make_object(struct md_inode_store *s, char id[33], mode_t kind, mode_
      * commit. Keep their single-open publication path; reserve IO is private
      * only while the store's existing watch-presence gate excludes observers. */
     int reserved=kind==S_IFREG && !(flags&O_PATH) && s->identity && !s->lifetime->temporary && !s->recording;
+    /* Directory claims only reset attributes; native directory attribute
+     * events are never published, so watchers do not exclude this inventory. */
+    if (kind==S_IFDIR && s->identity && !s->lifetime->temporary) reserved=1;
+    /* A symlink carrier's claim only sets its birth time; the watch owner
+     * drops that ATTRIB until the catalogued birth is published. */
+    if (kind==S_IFLNK && s->identity && !s->lifetime->temporary) reserved=1;
+    /* Scope roots keep their preselected identity. */
+    if (*id) reserved=0;
     if (!reserved && !*id) { int r=mdi_random_id(id); if (r) return r; }
-    if (reserved) {
+    if (reserved && kind==S_IFDIR) {
+        int r=mdi_reserve_directory(s,id);
+        if (r) return r;
+    } else if (reserved && kind==S_IFLNK) {
+        int r=mdi_reserve_symlink(s,id);
+        if (r) return r;
+    } else if (reserved) {
         *fd=mdi_reserve_file(s,id,flags,native);
         if (*fd<0) return *fd;
     } else if (kind == S_IFREG || kind == S_IFSOCK || kind == S_IFIFO || kind == S_IFCHR || kind == S_IFBLK) {
@@ -681,6 +699,15 @@ static int make_object(struct md_inode_store *s, char id[33], mode_t kind, mode_
     if (!r) r = checkpoint(s, MD_OBJECT_SYNCED);
     if (!r) r=mdi_register_object(s,id,kind,s->identity || kind==S_IFIFO || kind==S_IFCHR
         || kind==S_IFBLK ? (int)(mode&07777) : -1,uid,gid,&st,parent,node);
+    if (!r && reserved && kind==S_IFLNK) {
+        sqlite3_stmt *q=NULL;
+        r=mdi_query_acquire(s,MDI_LINK_TARGET_ADD,&q);
+        if (!r) r=mdi_bind_id(q,1,id);
+        if (!r) r=mdi_sql_error(sqlite3_bind_blob(q,2,target,(int)strlen(target),SQLITE_STATIC));
+        if (!r) r=mdi_sql_error(mdi_step(s,q));
+        r=mdi_query_release(q,r);
+        if (!r) r=mdi_node(s,id,node);
+    }
     if (!r && (p.acl_mask&MD_ACL_DEFAULT) && kind!=S_IFLNK) {
         r=mdi_acl_inherit(s,&p,node,(mode&07000)|(requested&0777));
         if (!r) r=mdi_node(s,id,node);
@@ -897,6 +924,13 @@ int md_inode_audit(struct md_inode_store *s, struct md_inode_audit *audit) {
     sqlite3_finalize(q); q = NULL;
     if (!r) r = mdi_prepare(s, "SELECT n.object FROM names n JOIN objects o ON n.object=o.object "
         "WHERE o.kind=16384 GROUP BY n.object HAVING count(*)>1", &q);
+    if (!r && mdi_step(s, q) != SQLITE_DONE) r = -EIO;
+    sqlite3_finalize(q);
+    /* Every carrier, and only a carrier, has a target of its recorded length. */
+    q = NULL;
+    if (!r) r = mdi_prepare(s, "SELECT 1 FROM objects o LEFT JOIN symlink_targets t ON t.object=o.object "
+        "WHERE ((o.kind=40960 AND o.rdev!=0)!=(t.object IS NOT NULL)) "
+        "OR (t.object IS NOT NULL AND length(t.target)!=o.rdev) LIMIT 1", &q);
     if (!r && mdi_step(s, q) != SQLITE_DONE) r = -EIO;
     sqlite3_finalize(q);
     int fd = r ? -1 : openat(s->objects, ".", O_DIRECTORY | O_CLOEXEC);

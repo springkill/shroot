@@ -150,8 +150,8 @@ static int walk(struct md_inode_store *s,int dirfd,const char *path,
             if (resolve & RESOLVE_NO_SYMLINKS) return -ELOOP;
             if (++links > 40) return -ELOOP;
             char target[PATH_MAX];
-            ssize_t n = readlinkat(s->objects, next.backing, target, sizeof(target));
-            if (n < 0) return -errno;
+            ssize_t n = mdi_link_target(s, &next, target, sizeof(target));
+            if (n < 0) return (int)n;
             size_t rest_length = strlen(cursor);
             if (!n) return -ENOENT;
             if ((size_t)n + rest_length >= sizeof(target)) return -ENAMETOOLONG;

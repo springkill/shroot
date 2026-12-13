@@ -1,45 +1,71 @@
 #define _GNU_SOURCE
 #include "inode_internal.h"
+#include "directory_record.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
-static int refill(struct md_inode_store *s) {
-    char ids[MDI_RESERVE_BATCH][33];
-    unsigned target=s->reserve_batch ? s->reserve_batch : MDI_RESERVE_INITIAL;
+static void fresh_add(struct md_inode_store *s,const char id[33]) {
+    if (s->reserve_fresh_count<MDI_RESERVE_FRESH) memcpy(s->reserve_fresh[s->reserve_fresh_count++],id,33);
+}
+/* Inventory created by this connection cannot carry a lost claim's contents. */
+static int fresh_take(struct md_inode_store *s,const char id[33]) {
+    for (unsigned i=0;i<s->reserve_fresh_count;++i) if (!memcmp(s->reserve_fresh[i],id,33)) {
+        memcpy(s->reserve_fresh[i],s->reserve_fresh[--s->reserve_fresh_count],33);
+        return 1;
+    }
+    return 0;
+}
+static int refill(struct md_inode_store *s,mode_t kind) {
+    unsigned limit=kind==S_IFREG ? MDI_RESERVE_BATCH : MDI_DIRECTORY_RESERVE_BATCH;
+    unsigned *batch=kind==S_IFDIR ? &s->directory_reserve_batch
+        : kind==S_IFLNK ? &s->symlink_reserve_batch : &s->reserve_batch;
+    char ids[MDI_DIRECTORY_RESERVE_BATCH][33];
+    unsigned target=*batch ? *batch : MDI_RESERVE_INITIAL;
     int r=0;
     unsigned count=0;
     for (;count<target && !r;++count) {
         r=mdi_random_id(ids[count]);
-        int fd=r ? -1 : openat(s->objects,ids[count],O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC|O_NOFOLLOW,0600);
-        if (!r && fd<0) {
-            r=-errno;
-            if (count && (r==-ENOSPC || r==-EDQUOT)) { r=0; break; }
+        int fd=-1;
+        if (!r && kind==S_IFDIR) {
+            if (mkdirat(s->objects,ids[count],0700)) r=-errno;
+        } else if (!r) {
+            fd=openat(s->objects,ids[count],O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC|O_NOFOLLOW,0600);
+            if (fd<0) r=-errno;
         }
-        if (!r) r=mdi_sync(s,fd);
+        if (r && count && (r==-ENOSPC || r==-EDQUOT)) { r=0; break; }
+        /* A carrier's data is never read: its target is catalogued. */
+        if (!r && fd>=0 && kind==S_IFREG) r=mdi_sync(s,fd);
         if (fd>=0 && close(fd) && !r) r=-errno;
     }
     /* Persist every dentry before any inventory row can reach the WAL, even
-     * through cache spill or an unrelated checkpoint. Failed refills orphan
-     * only unpublished files; exclusive maintenance can collect them. */
+     * through cache spill or an unrelated checkpoint. This one barrier covers
+     * the empty directories as well, as for batched overlay construction.
+     * Failed refills orphan only unpublished backings; exclusive maintenance
+     * can collect them. */
     if (!r) r=mdi_sync(s,s->objects);
     for (unsigned i=0;i<count && !r;++i) {
         sqlite3_stmt *q=NULL;
         r=mdi_query_acquire(s,MDI_RESERVE_ADD,&q);
         if (!r) r=mdi_bind_id(q,1,ids[i]);
+        if (!r) r=mdi_sql_error(sqlite3_bind_int(q,2,(int)kind));
         if (!r) r=mdi_sql_error(mdi_step(s,q));
         r=mdi_query_release(q,r);
+        if (!r && kind!=S_IFLNK) fresh_add(s,ids[i]);
     }
     /* Repeated depletion justifies more speculative work. A new connection
      * still consumes any durable inventory left by an earlier writer first. */
-    if (!r) s->reserve_batch=count>=MDI_RESERVE_BATCH/2 ? MDI_RESERVE_BATCH : count*2;
+    if (!r) *batch=count>=limit/2 ? limit : count*2;
     return r;
 }
-static int first(struct md_inode_store *s,char id[33]) {
+static int first(struct md_inode_store *s,mode_t kind,char id[33]) {
     sqlite3_stmt *q=NULL;
     int r=mdi_query_acquire(s,MDI_RESERVE_FIRST,&q);
+    if (!r) r=mdi_sql_error(sqlite3_bind_int(q,1,(int)kind));
     if (!r) {
         int rc=mdi_step(s,q);
         if (rc==SQLITE_DONE) r=-ENOENT;
@@ -50,6 +76,18 @@ static int first(struct md_inode_store *s,char id[33]) {
             else memcpy(id,text,33);
         }
     }
+    return mdi_query_release(q,r);
+}
+static int claim(struct md_inode_store *s,mode_t kind,char id[33]) {
+    int r=first(s,kind,id);
+    if (r==-ENOENT) { r=refill(s,kind); if (!r) r=first(s,kind,id); }
+    return r;
+}
+static int take(struct md_inode_store *s,const char id[33]) {
+    sqlite3_stmt *q=NULL;
+    int r=mdi_query_acquire(s,MDI_RESERVE_TAKE,&q);
+    if (!r) r=mdi_bind_id(q,1,id);
+    if (!r) r=mdi_sql_error(mdi_step(s,q));
     return mdi_query_release(q,r);
 }
 static int clear_attributes(int fd) {
@@ -66,11 +104,11 @@ static int clear_attributes(int fd) {
     return 0;
 }
 int mdi_reserve_file(struct md_inode_store *s,char id[33],int flags,mode_t mode) {
-    int r=first(s,id);
-    if (r==-ENOENT) { r=refill(s); if (!r) r=first(s,id); }
+    int r=claim(s,S_IFREG,id);
     /* A lost, unsynced claim may reappear after power failure. Reset contents,
      * attributes and times before handing it out again. Committed claims and
      * retained/unlinked backings are absent from this inventory. */
+    if (!r) fresh_take(s,id);
     if (!r && fchmodat(s->objects,id,0600,0)) r=-errno;
     int reset=r ? -1 : openat(s->objects,id,O_RDWR|O_CLOEXEC|O_NOFOLLOW);
     if (!r && reset<0) r=-errno;
@@ -84,11 +122,58 @@ int mdi_reserve_file(struct md_inode_store *s,char id[33],int flags,mode_t mode)
     if (!r && fd<0) r=-errno;
     if (!r && fchmod(reset,mode)) r=-errno;
     if (reset>=0) close(reset);
-    sqlite3_stmt *q=NULL;
-    if (!r) r=mdi_query_acquire(s,MDI_RESERVE_TAKE,&q);
-    if (!r) r=mdi_bind_id(q,1,id);
-    if (!r) r=mdi_sql_error(mdi_step(s,q));
-    r=mdi_query_release(q,r);
+    if (!r) r=take(s,id);
     if (r && fd>=0) close(fd);
     return r ? r : fd;
+}
+/* A lost claim may have received native leaves before power failure; they were
+ * never published, so the directory is emptied rather than handed out. */
+static int empty_directory(int fd) {
+    char buffer[4096];
+    for (;;) {
+        ssize_t n;
+        do { n=syscall(SYS_getdents64,fd,buffer,sizeof(buffer)); } while (n<0 && errno==EINTR);
+        if (n<0) return -errno;
+        if (!n) return 0;
+        for (size_t at=0;at<(size_t)n;) {
+            struct md_directory_entry entry;
+            if (!md_directory_record_read(buffer+at,(size_t)n-at,&entry)) return -EIO;
+            const char *name=buffer+at+offsetof(struct md_directory_entry,name);
+            at+=entry.size;
+            if (!strcmp(name,".") || !strcmp(name,"..")) continue;
+            if (entry.type==DT_DIR) return -EIO;
+            if (unlinkat(fd,name,0)) return -errno;
+        }
+    }
+}
+int mdi_reserve_directory(struct md_inode_store *s,char id[33]) {
+    int r=claim(s,S_IFDIR,id);
+    int pristine=!r && fresh_take(s,id);
+    if (!r && !pristine) {
+        int fd=openat(s->objects,id,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+        struct stat st;
+        if (fd<0) r=-errno;
+        else if (fstat(fd,&st)) r=-errno;
+        else if (!S_ISDIR(st.st_mode)) r=-EIO;
+        if (!r && (st.st_mode&07777)!=0700 && fchmod(fd,0700)) r=-errno;
+        if (!r) r=empty_directory(fd);
+        if (!r) r=clear_attributes(fd);
+        if (fd>=0) close(fd);
+    }
+    /* Birth time is the claim, not the refill. Directory attribute events are
+     * not published from native backings, so this adds no guest notification. */
+    if (!r && utimensat(s->objects,id,NULL,AT_SYMLINK_NOFOLLOW)) r=-errno;
+    if (!r) r=take(s,id);
+    return r;
+}
+int mdi_reserve_symlink(struct md_inode_store *s,char id[33]) {
+    int r=claim(s,S_IFLNK,id);
+    /* Contents and physical attributes of a carrier are never interpreted, so
+     * a lost claim only needs its identity checked. Birth time is the claim. */
+    struct stat st;
+    if (!r && fstatat(s->objects,id,&st,AT_SYMLINK_NOFOLLOW)) r=-errno;
+    if (!r && (!S_ISREG(st.st_mode) || st.st_nlink!=1)) r=-EIO;
+    if (!r && utimensat(s->objects,id,NULL,AT_SYMLINK_NOFOLLOW)) r=-errno;
+    if (!r) r=take(s,id);
+    return r;
 }

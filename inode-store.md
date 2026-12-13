@@ -106,7 +106,7 @@ unlink, including stale listeners; existing connections survive unlink/rebind.
 Format 17 is the compatibility baseline. SQLite `application_id=0x53485254`
 identifies Shroot, `user_version=17` identifies the storage family, and the
 `properties` row `schema-revision` identifies the metadata revision (initially 1,
-currently 6). Revision 2 adds native-publication intents and large directory-cookie
+currently 7). Revision 2 adds native-publication intents and large directory-cookie
 mappings. Revision 3 replaces fixed overlay-attribute slots with named logical
 xattrs, preserving existing overlay values and tombstones. Guest `trusted.*`
 attributes use the same inode identity and guest capability checks; they do not
@@ -116,6 +116,10 @@ Revision 5 admits store-relative shared-source paths; absolute rows remain reada
 Revision 6 retains logical xattrs of open-unlinked native files. A private random
 identity on the retained inode keys these attributes, independently of inode-number
 reuse; exclusive maintenance collects the records after all store custodians exit.
+Revision 7 types allocation inventory (regular files, empty directories and
+symlink carriers) and adds `symlink_targets`. A symlink carrier is an empty
+regular backing; its target is catalogued and `objects.rdev` mirrors the target
+length, so a native symlink keeps rdev zero. Existing inventory remains regular.
 These revisions do not move installed
 data or change image import identity.
 Admission validates those markers before current-schema namespace queries or
@@ -713,6 +717,16 @@ independent of OCI parsing and launch-local directory attachments.
   Active directory watches retain the single-open allocation path, avoiding
   exposure of internal preparation events. Trusted operations without virtual
   credentials preserve native umask semantics and also allocate directly.
+  Guest directory and symlink creation with virtual credentials also claims
+  inventory: empty `0700` directories or empty regular carriers, created in
+  refills of up to 256 covered by one objects-directory barrier. A claim stamps
+  its birth time; a restored lost directory claim is emptied and its mode and
+  xattrs reset. Claims stay enabled under active watches because the watch
+  owner drops directory ATTRIB/MODIFY and a carrier's ATTRIB before its
+  catalogued birth is published. Symlink resolution, readlink, lstat, backup,
+  overlay copy-up and snapshots read a carrier's target from the catalogue.
+  Sealing replaces carriers with native symlinks after an objects barrier and
+  removes the retired carriers after commit, so shared sources never hold them.
   Other types sync their containing directory before publishing a reference.
   Snapshots do not copy a source's allocation inventory.
 - Overlay construction batches synchronization of newly allocated entries in
@@ -824,7 +838,9 @@ identity, unknown revisions, journal preparation and rebuildable indexes along
 with the image/snapshot/backup workflows. These tests do not add old-format support.
 
 `test_durability` checks data and WAL failures, directory-sync failure before
-reserve publication, concurrent reserve claims, watch-event transparency,
+reserve publication, concurrent reserve claims, directory and carrier
+inventory barriers, carrier symlink projection, lost directory/carrier claims,
+sealed carrier materialization, watch-event transparency,
 hardlinks/rename/unlinked descriptors and snapshot-local inventory. A modeled
 power-loss test kills a writer and discards uncheckpointed WAL, checking both
 recovery to the old namespace and preservation after an explicit barrier.

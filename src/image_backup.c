@@ -131,8 +131,8 @@ static int write_tree(struct md_inode_store *s, struct archive *ar) {
             if (!r && (fd = openat(directory, node.backing, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0) r = -errno;
         }
         if (!r && !linked && node.kind == S_IFLNK) {
-            char target[PATH_MAX]; ssize_t n = readlinkat(s->objects, node.backing, target, sizeof(target)-1);
-            if (n < 0) r = -errno; else { target[n] = 0; archive_entry_set_symlink(e, target); }
+            char target[PATH_MAX]; ssize_t n = mdi_link_target(s, &node, target, sizeof(target)-1);
+            if (n < 0) r = (int)n; else { target[n] = 0; archive_entry_set_symlink(e, target); }
         }
         if (!r && !linked) r = security(s, &node, e);
         if (!r && !linked) r = attributes(s, &node, e);

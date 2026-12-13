@@ -401,12 +401,13 @@ static int native_event(struct md_inode_watches *w, struct watch_source *backend
         if (!r) r = mdi_bind_id(object, 1, event->name);
         if (!r) r = mdi_sql_error(sqlite3_bind_int(object, 2, source));
         char id[33] = {0};
-        int directory=0;
+        int directory=0,link=0;
         if (!r) {
             int rc = mdi_step(s, object);
             if (rc == SQLITE_ROW && sqlite3_column_bytes(object, 0) == 32) {
                 memcpy(id, sqlite3_column_text(object, 0), 32);
                 directory=sqlite3_column_int(object,1)==S_IFDIR;
+                link=sqlite3_column_int(object,1)==S_IFLNK;
             }
             else if (rc != SQLITE_DONE) r = mdi_sql_failure(rc);
         }
@@ -416,6 +417,22 @@ static int native_event(struct md_inode_watches *w, struct watch_source *backend
          * timestamps also change for child namespace operations, with no
          * corresponding parent MODIFY/ATTRIB notification in Linux. */
         if (directory) mask&=~(IN_MODIFY|IN_ATTRIB);
+        /* Symlink data never changes. A carrier claim stamps its birth time
+         * before the catalogue birth; that ATTRIB precedes the guest CREATE. */
+        if (link) mask&=~IN_MODIFY;
+        if (link && (mask&IN_ATTRIB) && !(event->mask&IN_CREATE) && !birth) {
+            sqlite3_stmt *query=NULL;
+            r=mdi_query_acquire(s,MDI_EVENT_BIRTH,&query);
+            if (!r) r=mdi_bind_id(query,1,id);
+            if (!r) r=mdi_sql_error(sqlite3_bind_int64(query,2,backend->cursor));
+            if (!r) {
+                int next=mdi_step(s,query);
+                if (next==SQLITE_ROW) mask&=~IN_ATTRIB;
+                else if (next!=SQLITE_DONE) r=mdi_sql_failure(next);
+            }
+            r=mdi_query_release(query,r);
+            if (r) return r;
+        }
         if (!mask || (mask==IN_ISDIR)) return 0;
         if ((event->mask&IN_CREATE) || birth) {
             /* Allocation opens its backing before catalogue commit. Publish

@@ -50,7 +50,22 @@ int md_inode_store_format(void) { return 17; }
     "FROM names n JOIN objects o ON n.object=o.object WHERE o.kind!=16384;"
 /* Revision 5 admits store-relative source paths; existing absolute paths remain
  * readable. The marker prevents older readers from misinterpreting new rows. */
-static const char *const revisions[]={PUBLICATION_SCHEMA,XATTR_UPGRADE,DENTRY_UPGRADE,"SELECT 1",DETACHED_XATTR_SCHEMA};
+/* Revision 7 keeps empty directories and symlink carriers in the allocation
+ * inventory. A carrier is an empty regular backing whose link target is
+ * catalogued; objects.rdev mirrors its length so readers can project lstat
+ * without a join. Older readers would misinterpret either representation. */
+#define SYMLINK_TARGET_SCHEMA \
+    "CREATE TABLE symlink_targets(object TEXT PRIMARY KEY REFERENCES objects ON DELETE CASCADE," \
+    "target BLOB NOT NULL CHECK(length(target) BETWEEN 1 AND 4095)) STRICT;" \
+    "CREATE TRIGGER symlink_target_added AFTER INSERT ON symlink_targets BEGIN " \
+    "UPDATE objects SET rdev=length(NEW.target) WHERE object=NEW.object; END;" \
+    "CREATE TRIGGER symlink_target_removed AFTER DELETE ON symlink_targets BEGIN " \
+    "UPDATE objects SET rdev=0 WHERE object=OLD.object; END;"
+#define RESERVE_KIND_SCHEMA \
+    "ALTER TABLE allocation_reserve ADD COLUMN kind INTEGER NOT NULL DEFAULT 32768 " \
+    "CHECK(kind IN (32768,16384,40960));" SYMLINK_TARGET_SCHEMA
+static const char *const revisions[]={PUBLICATION_SCHEMA,XATTR_UPGRADE,DENTRY_UPGRADE,"SELECT 1",DETACHED_XATTR_SCHEMA,
+    RESERVE_KIND_SCHEMA};
 const struct mdi_schema_plan mdi_schema_current = {revisions,sizeof(revisions)/sizeof(*revisions)};
 int md_inode_store_revision(void) { return 1 + (int)mdi_schema_current.count; }
 
@@ -70,6 +85,8 @@ int mdi_schema_indexes(struct md_inode_store *s) {
         "CREATE INDEX IF NOT EXISTS native_publication_parent ON native_publication(parent);"
         "CREATE INDEX IF NOT EXISTS inode_channels_channel ON inode_channels(channel);"
         "CREATE INDEX IF NOT EXISTS events_object ON events(object,sequence);"
+        /* Each claim takes the first inventory row of one kind. */
+        "CREATE INDEX IF NOT EXISTS allocation_reserve_kind ON allocation_reserve(kind,backing);"
         "COMMIT;");
     if (r) mdi_sql(s,"ROLLBACK");
     return r;
@@ -184,7 +201,8 @@ int mdi_schema_admit_offline(int root,sqlite3 *db) {
 int mdi_schema_begin_create(struct md_inode_store *s) {
     int r=mdi_sql(s, "BEGIN IMMEDIATE;"
             "PRAGMA application_id=1397248596; PRAGMA user_version=17;"
-            "CREATE TABLE allocation_reserve(backing TEXT PRIMARY KEY CHECK(length(backing)=32)) STRICT;"
+            "CREATE TABLE allocation_reserve(backing TEXT PRIMARY KEY CHECK(length(backing)=32), "
+                "kind INTEGER NOT NULL DEFAULT 32768 CHECK(kind IN (32768,16384,40960))) STRICT;"
             "CREATE TABLE objects(object TEXT PRIMARY KEY CHECK(length(object)=32),kind INTEGER NOT NULL,"
                 "device INTEGER NOT NULL,inode INTEGER NOT NULL,parent TEXT REFERENCES objects,"
                 "name_count INTEGER NOT NULL DEFAULT 0 CHECK(name_count>=0),"
@@ -270,7 +288,7 @@ int mdi_schema_begin_create(struct md_inode_store *s) {
                 "UPDATE objects SET acl_mask=acl_mask&~OLD.type WHERE object=OLD.object; END;"
             "CREATE TABLE events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, parent TEXT NOT NULL,"
             "object TEXT NOT NULL,name BLOB NOT NULL,mask INTEGER NOT NULL,cookie INTEGER NOT NULL) STRICT;");
-    if (!r) r=mdi_sql(s,PUBLICATION_SCHEMA DENTRY_SCHEMA);
+    if (!r) r=mdi_sql(s,PUBLICATION_SCHEMA DENTRY_SCHEMA SYMLINK_TARGET_SCHEMA);
     if (!r) r=set_revision(s,md_inode_store_revision());
     return r;
 }

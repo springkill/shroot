@@ -14,8 +14,8 @@ static int clone_node(struct md_inode_store *source, struct md_inode_store *targ
     if (r) return r;
     if (node->kind == S_IFLNK) {
         char value[PATH_MAX];
-        ssize_t n = readlinkat(source->objects, node->backing, value, sizeof(value));
-        if (n < 0) return -errno;
+        ssize_t n = mdi_link_target(source, node, value, sizeof(value));
+        if (n < 0) return (int)n;
         if ((size_t)n >= sizeof(value)) return -ENAMETOOLONG;
         value[n] = 0;
         if (symlinkat(value, target->objects, node->backing)) return -errno;
@@ -99,6 +99,7 @@ int md_inode_snapshot(struct md_inode_store *source, struct md_inode_store *targ
             }
             sqlite3_finalize(local);
             sqlite3_stmt *q = NULL;
+            int carriers = 0;
             if (!r) r = mdi_prepare(source, "SELECT object FROM objects", &q);
             while (!r) {
                 int rc = mdi_step(source, q);
@@ -106,9 +107,12 @@ int md_inode_snapshot(struct md_inode_store *source, struct md_inode_store *targ
                 if (rc != SQLITE_ROW) { r = mdi_sql_failure(rc); break; }
                 struct mdi_node node;
                 r = mdi_node(source, (const char *)sqlite3_column_text(q, 0), &node);
+                if (!r) carriers |= mdi_link_carrier(&node);
                 if (!r) r = clone_node(source, target, &node, origin);
             }
             sqlite3_finalize(q);
+            /* Clones are native symlinks; their triggers reset rdev. */
+            if (!r && carriers) r = mdi_sql(target, "DELETE FROM symlink_targets");
             if (!r) r = mdi_sql(target, "INSERT INTO backings SELECT backing,object,device,inode,source,scope FROM objects");
             if (!r) r = mdi_sql(target, "DELETE FROM sources WHERE NOT EXISTS "
                 "(SELECT 1 FROM objects WHERE objects.source=sources.id AND objects.scope=sources.scope) "

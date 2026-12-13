@@ -235,8 +235,8 @@ static int copy_node(struct merge *m, const struct mdi_node *source,
         char link[PATH_MAX];
         r=0;
         if (source->kind==S_IFLNK) {
-            ssize_t n=readlinkat(m->source->objects,source->backing,link,sizeof(link));
-            if (n<0) r=-errno;
+            ssize_t n=mdi_link_target(m->source,source,link,sizeof(link));
+            if (n<0) r=(int)n;
             else if ((size_t)n==sizeof(link)) r=-ENAMETOOLONG;
             else link[n]=0;
         }
