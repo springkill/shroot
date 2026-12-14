@@ -23,6 +23,8 @@ struct subscription {
     int wd, native;
     unsigned mask;
     char object[33];
+    /* A native directory: its own kernel events are its logical events. */
+    int physical;
     dev_t device;
     ino_t inode;
     int64_t after;
@@ -496,12 +498,13 @@ static int native_event(struct md_inode_watches *w, struct watch_source *backend
                  * Publication hides its physical move but never guest data IO. */
                 unsigned mask=event->mask;
                 if (*p->object) {
-                    if (!event->len) mask=0;
+                    if (!event->len && (!p->physical || backend->publishing)) mask=0;
                     else if (backend->publishing) mask&=~(IN_CREATE|IN_DELETE|IN_MOVED_FROM|IN_MOVED_TO);
                 }
                 if (mask && birth && *p->object) {
-                    r=publish(w,i,link,IN_CREATE,0,event->name);
-                    if (!r && *link==p) r=publish(w,i,link,IN_OPEN,0,event->name);
+                    /* A staged directory is created, not opened. */
+                    r=publish(w,i,link,IN_CREATE|(event->mask&IN_ISDIR),0,event->name);
+                    if (!r && *link==p && !(event->mask&IN_ISDIR)) r=publish(w,i,link,IN_OPEN,0,event->name);
                 } else if (mask) r=publish(w,i,link,mask,event->cookie,event->len ? event->name : NULL);
             }
             if (*link == p) link = &p->next;
@@ -635,9 +638,11 @@ static int add(struct md_inode_store *owner, struct md_inode_store *selected,
     const struct md_identity *previous=s->identity;
     s->identity=selected->identity;
     if (!r) r = mdi_permission(s, &watched, R_OK, 0);
-    if (!r && watched.native && watched.attached) r=mdi_leaf_promote(s,&watched);
+    /* A native directory is watched in place. Its identity survives a later
+     * promotion, and all of its names and self events are physical. */
+    if (!r && watched.native && watched.attached && watched.kind!=S_IFDIR) r=mdi_leaf_promote(s,&watched);
     s->identity=previous;
-    if (!r && !watched.native) memcpy(identity, watched.id, sizeof(identity));
+    if (!r && (!watched.native || watched.kind==S_IFDIR)) memcpy(identity, watched.id, sizeof(identity));
     r = mdi_finish(s, r);
     if (r && r != -EXDEV) return r;
     struct subscription *p = i->subscriptions;
@@ -662,8 +667,9 @@ static int add(struct md_inode_store *owner, struct md_inode_store *selected,
     if (r) { md_user_charge_release(p->charge,MD_USER_INOTIFY_WATCHES); free(p); return r; }
     struct mdi_node node;
     r = mdi_fd(s, object, &node);
-    if (!r && !node.native) memcpy(p->object, node.id, sizeof(p->object));
+    if (!r && (!node.native || node.kind==S_IFDIR)) memcpy(p->object, node.id, sizeof(p->object));
     else if (r == -EXDEV) r = 0;
+    p->physical=!r && node.native && node.kind==S_IFDIR;
     p->mask=mask;
     /* Registration excludes already queued native data, just as the journal
      * cursor excludes earlier commits. Snapshot the finite backlog so writers

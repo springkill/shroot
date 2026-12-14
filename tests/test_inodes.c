@@ -906,7 +906,10 @@ static void path_prefixes(void) {
     int rootfd=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); CHECK(rootfd>=0);
     CHECK(!md_inode_import_metadata(s,rootfd,0,0,0755));
     const char *dirs[]={"/a","/a/b","/a/b/c","/proc","/proc/child"};
+    /* Prefix routes remember catalogue directories, not native trees. */
+    int native=s->native_files; s->native_files=0;
     for (unsigned i=0;i<sizeof(dirs)/sizeof(*dirs);++i) CHECK(!md_inode_mkdir(s,-1,dirs[i],0755));
+    s->native_files=native;
     int fd=md_inode_create(s,-1,"/a/b/c/file",0644); CHECK(fd>=0);
     int b=md_inode_open(s,-1,"/a/b",O_RDONLY|O_DIRECTORY,0); CHECK(b>=0);
     int c=md_inode_open(s,-1,"/a/b/c",O_RDONLY|O_DIRECTORY,0); CHECK(c>=0);

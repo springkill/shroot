@@ -41,31 +41,6 @@ int mdi_retire_detached_objects(struct md_inode_store *s) {
         "DROP TABLE retired_objects");
 }
 
-static int discard_leaves(int objects,const char *name) {
-    if (!unlinkat(objects,name,AT_REMOVEDIR)) return 0;
-    if (errno!=ENOTEMPTY && errno!=EEXIST) return -errno;
-    int ref=openat(objects,name,O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-    if (ref<0) return -errno;
-    struct stat pinned;
-    int fd=fstat(ref,&pinned) ? -errno : md_private_directory_for_removal(ref,pinned.st_mode);
-    close(ref);
-    if (fd<0) return fd;
-    DIR *dir=fdopendir(fd);
-    if (!dir) { int r=-errno; close(fd); return r; }
-    int r=0;
-    while (!r) {
-        errno=0; struct dirent *entry=readdir(dir);
-        if (!entry) { if (errno) r=-errno; break; }
-        if (!strcmp(entry->d_name,".") || !strcmp(entry->d_name,"..")) continue;
-        struct stat st;
-        if (fstatat(fd,entry->d_name,&st,AT_SYMLINK_NOFOLLOW)) r=-errno;
-        else if (!S_ISREG(st.st_mode) || st.st_nlink!=1) r=-EIO;
-        else if (unlinkat(fd,entry->d_name,0)) r=-errno;
-    }
-    closedir(dir);
-    if (!r && unlinkat(objects,name,AT_REMOVEDIR)) r=-errno;
-    return r;
-}
 int mdi_discard_untracked_backings(struct md_inode_store *s) {
     int fd=openat(s->objects,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     if (fd<0) return -errno;
@@ -89,7 +64,8 @@ int mdi_discard_untracked_backings(struct md_inode_store *s) {
         if (!r && next==SQLITE_DONE) {
             struct stat st;
             if (fstatat(fd,entry->d_name,&st,AT_SYMLINK_NOFOLLOW)) r=-errno;
-            if (!r && S_ISDIR(st.st_mode)) r=discard_leaves(fd,entry->d_name);
+            /* An untracked directory body may contain a native tree. */
+            if (!r && S_ISDIR(st.st_mode)) r=md_private_tree_discard(fd,entry->d_name);
             else if (!r && unlinkat(fd,entry->d_name,0)) r=-errno;
         } else if (!r && next!=SQLITE_ROW) r=mdi_sql_failure(next);
         int reset=mdi_sql_error(sqlite3_reset(q));

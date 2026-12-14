@@ -94,8 +94,11 @@ static int parent_directory(struct md_inode_store *s,const struct intent *p,stru
     if (r) close(fd);
     return r ? r : fd;
 }
+/* The intent records identity, not type: the physical body is authoritative
+ * during recovery. Revision 8 admits native directories and symlinks. */
 static int matches(const struct stat *st,const struct intent *p) {
-    return S_ISREG(st->st_mode) && st->st_dev==p->device && st->st_ino==p->inode && st->st_nlink==1;
+    if (st->st_dev!=p->device || st->st_ino!=p->inode) return 0;
+    return S_ISDIR(st->st_mode) || ((S_ISREG(st->st_mode) || S_ISLNK(st->st_mode)) && st->st_nlink==1);
 }
 static int named(int directory,const char *name,struct stat *st) {
     if (!fstatat(directory,name,st,AT_SYMLINK_NOFOLLOW)) return 1;
@@ -110,6 +113,7 @@ static int publish(struct md_inode_store *s,const struct intent *p) {
     int a=named(directory,p->name,&source),b=named(s->objects,p->object,&target);
     int r=a<0 ? a : b<0 ? b : (a && b) || (!a && !b) ? -ESTALE
         : !matches(a ? &source : &target,p) ? -ESTALE : 0;
+    mode_t kind=r ? 0 : (a ? source.st_mode : target.st_mode)&S_IFMT;
     if (!r) r=watch_boundary(s,1);
     if (!r && a) r=(int)md_host_rename(directory,p->name,s->objects,p->object,RENAME_NOREPLACE);
     /* Promotion changes representation, not the visible parent contents. */
@@ -121,10 +125,11 @@ static int publish(struct md_inode_store *s,const struct intent *p) {
     observed(s,MD_PUBLICATION_MOVED);
     r=mdi_sql(s,"BEGIN IMMEDIATE");
     sqlite3_stmt *q=NULL;
-    if (!r) r=mdi_prepare(s,"INSERT INTO objects(object,kind,device,inode,backing,logical_inode,logical_device,mode,uid,gid,scope) "
-        "VALUES(?1,32768,?4,?5,?1,?5,?4,?8,?6,?7,?9)",&q);
+    if (!r) r=mdi_prepare(s,"INSERT INTO objects(object,kind,parent,device,inode,backing,logical_inode,logical_device,mode,uid,gid,scope) "
+        "VALUES(?1,?10,CASE WHEN ?10=16384 THEN ?2 END,?4,?5,?1,?5,?4,?8,?6,?7,?9)",&q);
     if (!r) r=bind_intent(q,p);
     if (!r) r=mdi_bind_id(q,9,parent.scope);
+    if (!r) r=mdi_sql_error(sqlite3_bind_int(q,10,(int)kind));
     if (!r) r=mdi_sql_error(mdi_step(s,q));
     sqlite3_finalize(q);
     if (!r) {
@@ -206,9 +211,10 @@ int mdi_publication_promote(struct md_inode_store *s,const struct mdi_node *pare
      * watches may need it on read-only mounts/superblocks; only a sealed
      * backing store or an inspection owner forbids representation changes. */
     if (s->readonly || s->publication->inspect) return -EROFS;
-    if (!parent || !expected || !out || parent->kind!=S_IFDIR || parent->source
-            || !parent->attached || strcmp(parent->scope,s->lifetime->scope)
-            || !S_ISREG(expected->st_mode) || expected->st_nlink!=1) return -EINVAL;
+    if (!parent || !expected || !out || parent->kind!=S_IFDIR || parent->source || parent->native
+            || !parent->attached || strcmp(parent->scope,s->lifetime->scope)) return -EINVAL;
+    if (S_ISDIR(expected->st_mode) ? !expected->st_nlink
+            : (!S_ISREG(expected->st_mode) && !S_ISLNK(expected->st_mode)) || expected->st_nlink!=1) return -EINVAL;
     int r=mdi_name_valid(name);
     struct intent p={.device=expected->st_dev,.inode=expected->st_ino};
     if (!r) r=mdi_leaf_id(expected,parent->scope,p.object);
@@ -224,14 +230,19 @@ int mdi_publication_promote(struct md_inode_store *s,const struct mdi_node *pare
     if (r) return r<0 ? r : -EEXIST;
     int directory=parent_directory(s,&p,&ignored,NULL);
     if (directory<0) return directory;
-    int fd=openat(directory,name,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+    struct mdi_native_owner owner;
+    mdi_leaf_inherited(&ignored,&owner);
+    /* A symlink has no data to sync; the parent directory sync covers it. */
+    int link=S_ISLNK(expected->st_mode);
+    int fd=openat(directory,name,(link ? O_PATH : O_RDONLY|O_NONBLOCK)|O_NOFOLLOW|O_CLOEXEC);
     r=fd<0 ? -errno : 0;
     struct stat st;
     if (!r && fstat(fd,&st)) r=-errno;
+    if (!r && ((st.st_mode^expected->st_mode)&S_IFMT)) r=-ESTALE;
     if (!r && !matches(&st,&p)) r=-ESTALE;
-    if (!r) r=mdi_native_stat(fd,&st);
+    if (!r) r=mdi_native_stat(fd,&st,&owner);
     if (!r) { p.uid=st.st_uid; p.gid=st.st_gid; p.mode=st.st_mode&07777; }
-    if (!r) r=mdi_sync(s,fd);
+    if (!r && !link) r=mdi_sync(s,fd);
     if (!r) r=mdi_sync(s,directory);
     if (fd>=0) close(fd);
     close(directory);

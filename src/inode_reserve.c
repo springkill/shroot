@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "inode_internal.h"
 #include "directory_record.h"
+#include "private_tree.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -126,8 +127,8 @@ int mdi_reserve_file(struct md_inode_store *s,char id[33],int flags,mode_t mode)
     if (r && fd>=0) close(fd);
     return r ? r : fd;
 }
-/* A lost claim may have received native leaves before power failure; they were
- * never published, so the directory is emptied rather than handed out. */
+/* A lost claim may have received native entries before power failure; they
+ * were never published, so the directory is emptied rather than handed out. */
 static int empty_directory(int fd) {
     char buffer[4096];
     for (;;) {
@@ -141,8 +142,10 @@ static int empty_directory(int fd) {
             const char *name=buffer+at+offsetof(struct md_directory_entry,name);
             at+=entry.size;
             if (!strcmp(name,".") || !strcmp(name,"..")) continue;
-            if (entry.type==DT_DIR) return -EIO;
-            if (unlinkat(fd,name,0)) return -errno;
+            int r=entry.type==DT_DIR ? md_private_tree_discard(fd,name)
+                : unlinkat(fd,name,0) ? -errno : 0;
+            if (r==-EISDIR) r=md_private_tree_discard(fd,name);
+            if (r) return r;
         }
     }
 }

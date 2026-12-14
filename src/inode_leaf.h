@@ -7,6 +7,23 @@ struct mdi_node;
 struct mdi_path_pin;
 struct md_inode_birth;
 int mdi_leaf_id(const struct stat *,const char *scope,char out[33]);
+/* Owner inherited by selector-less physical children of parent. */
+struct mdi_native_owner;
+void mdi_leaf_inherited(const struct mdi_node *parent,struct mdi_native_owner *);
+/* Native entry at backing below catalogue directory anchor. ESTALE: absent. */
+int mdi_leaf_resolve(struct md_inode_store *,const char *anchor,const char *backing,struct mdi_node *);
+/* Inherited owner of a native entry, from its current physical parent. */
+int mdi_leaf_owner(struct md_inode_store *,const struct mdi_node *,struct mdi_native_owner *);
+/* Make the inherited owner of node, or of every selector-less child of a
+ * directory, explicit before that inheritance changes. Children that are
+ * symlinks are promoted, which may promote the directory itself. */
+int mdi_leaf_pin_owner(struct md_inode_store *,const struct mdi_node *,const struct mdi_native_owner *current);
+/* Retire remembered native descriptor resolutions in this connection. */
+void mdi_leaf_forget(struct md_inode_store *);
+int mdi_leaf_pin_children(struct md_inode_store *,struct mdi_node *directory);
+int mdi_leaf_parent(struct md_inode_store *,const struct mdi_node *,struct mdi_node *);
+int mdi_leaf_mkdir(struct md_inode_store *,const struct mdi_node *,const char *,mode_t);
+int mdi_leaf_symlink(struct md_inode_store *,const struct mdi_node *,const char *,const char *target);
 int mdi_leaf_lookup(struct md_inode_store *,const struct mdi_node *parent,const char *name,struct mdi_node *,struct stat *,struct mdi_path_pin *);
 int mdi_leaf_descriptor(struct md_inode_store *,int,const struct stat *,struct mdi_node *);
 int mdi_leaf_promote(struct md_inode_store *,struct mdi_node *);

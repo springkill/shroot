@@ -293,6 +293,9 @@ static void recovery(const char *path,int durable) {
         assert(!md_inode_mkdir(s,-1,"pending-dir",0755));
         int leaf=md_inode_create(s,-1,"pending-dir/leaf",0600); assert(leaf>=0);
         assert(write(leaf,"lost",4)==4); close(leaf);
+        /* A native tree below the claimed directory. */
+        assert(!md_inode_mkdir(s,-1,"pending-dir/tree",0755) && !md_inode_mkdir(s,-1,"pending-dir/tree/nested",0755));
+        leaf=md_inode_create(s,-1,"pending-dir/tree/nested/leaf",0600); assert(leaf>=0); close(leaf);
         assert(!md_inode_symlink(s,"lost-target",-1,"pending-link"));
         if (durable) assert(!md_inode_sync(s,fd,MD_INODE_SYNC_DATA));
         /* No SQLite close/checkpoint. This process-death boundary also leaves
@@ -314,6 +317,7 @@ static void recovery(const char *path,int durable) {
         char target[32]={0};
         assert(md_inode_readlink(s,-1,"pending-link",target,sizeof(target))==11 && !strcmp(target,"lost-target"));
         assert(!md_inode_stat(s,-1,"pending-dir/leaf",0,&st) && st.st_size==4);
+        assert(!md_inode_stat(s,-1,"pending-dir/tree/nested/leaf",0,&st) && S_ISREG(st.st_mode));
     } else {
         assert(!md_inode_stat(s,-1,"base",0,&st));
         assert(md_inode_stat(s,-1,"renamed",0,&st)==-ENOENT);

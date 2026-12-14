@@ -2,6 +2,7 @@
 #include "inode_internal.h"
 #include "inode_overlay.h"
 #include "inode_native.h"
+#include "inode_leaf.h"
 #include "fs_operation.h"
 #include "linux_abi.h"
 #include "file_permissions.h"
@@ -195,10 +196,13 @@ int mdi_setattr_permission(struct md_inode_store *s, const struct mdi_node *node
 int mdi_metadata(struct md_inode_store *s, const struct mdi_node *node, uint32_t uid, uint32_t gid, mode_t mode) {
     if (uid == UINT32_MAX || gid == UINT32_MAX || (mode & ~07777)) return -EINVAL;
     if (node->native) {
-        int fd=mdi_backing_open(s,node,O_PATH);
-        if (fd<0) return fd;
-        int r=mdi_native_metadata(fd,uid,gid,mode,!s->lifetime->temporary);
-        close(fd); return r;
+        struct mdi_native_owner owner;
+        int r=mdi_leaf_owner(s,node,&owner);
+        int fd=r ? -1 : mdi_backing_open(s,node,O_PATH);
+        if (!r && fd<0) r=fd;
+        if (!r) r=mdi_native_metadata(fd,uid,gid,mode,!s->lifetime->temporary,&owner);
+        if (fd>=0) close(fd);
+        return r;
     }
     sqlite3_stmt *q = NULL;
     int r = mdi_query_acquire(s, MDI_METADATA, &q);
@@ -217,10 +221,16 @@ int mdi_metadata(struct md_inode_store *s, const struct mdi_node *node, uint32_t
     return r;
 }
 int md_inode_import_metadata(struct md_inode_store *s, int fd, uint32_t uid, uint32_t gid, mode_t mode) {
-    int r = mdi_begin(s, 1);
+    int r = mdi_begin(s, 0);
     if (r) return r;
     struct mdi_node node;
+    struct stat st;
     r = mdi_fd(s, fd, &node);
+    if (!r) r = mdi_stat(s, &node, &st);
+    /* Selector-less children keep their current owner, as for chown. */
+    if (!r && node.kind == S_IFDIR && (node.native || !node.root_leaves) && (st.st_uid != uid || st.st_gid != gid))
+        r = mdi_leaf_pin_children(s, &node);
+    if (!r) r = mdi_write(s);
     if (!r) r = mdi_copy_up(s, &node);
     if (!r) r = mdi_metadata(s, &node, uid, gid, mode);
     return mdi_commit(s, r);
@@ -245,6 +255,14 @@ int md_inode_metadata(struct md_inode_store *s, const struct md_fs_request *q) {
     if (!r) r=mdi_setattr_permission(s,&node,q,ids);
     if (!r && q->operation==MD_FS_UTIMENS && q->attributes.nanos[0]==UTIME_OMIT
             && q->attributes.nanos[1]==UTIME_OMIT) return mdi_finish(s,0);
+    int owner_change=!r && q->operation==MD_FS_CHOWN
+        && ((q->attributes.uid!=UINT32_MAX && q->attributes.uid!=st.st_uid)
+        || (q->attributes.gid!=UINT32_MAX && q->attributes.gid!=st.st_gid));
+    /* Selector-less children inherit this directory's owner. Make their current
+     * owner explicit first; a symlink cannot represent a different owner. */
+    if (owner_change && node.kind==S_IFDIR && (node.native || !node.root_leaves))
+        r=mdi_leaf_pin_children(s,&node);
+    if (!r && owner_change && node.native && node.kind==S_IFLNK) r=mdi_leaf_promote(s,&node);
     if (!r && !node.native) r=mdi_write(s);
     if (!r) r=mdi_overlay_setattr(s,&node,q);
     uint32_t uid = st.st_uid, gid = st.st_gid;
@@ -273,8 +291,11 @@ int md_inode_metadata(struct md_inode_store *s, const struct md_fs_request *q) {
     int dir = r ? -1 : mdi_backing_directory(s, &node);
     if (!r && dir < 0) r = dir;
     if (!r && node.native && q->operation==MD_FS_CHOWN) {
-        int fd=mdi_backing_open(s,&node,O_PATH);
-        r=fd<0 ? fd : mdi_native_chown(fd,uid,gid,mode,!s->lifetime->temporary);
+        struct mdi_native_owner owner;
+        r=mdi_leaf_owner(s,&node,&owner);
+        int fd=r ? -1 : mdi_backing_open(s,&node,O_PATH);
+        if (!r && fd<0) r=fd;
+        if (!r) r=mdi_native_chown(fd,uid,gid,mode,!s->lifetime->temporary,&owner);
         if (fd>=0) close(fd);
     } else if (!r && (ids || node.native) && q->operation != MD_FS_UTIMENS) r = mdi_metadata(s, &node, uid, gid, mode);
     else if (!r && q->operation == MD_FS_CHMOD) {

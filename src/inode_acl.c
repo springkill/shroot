@@ -100,6 +100,8 @@ void md_inode_acl(struct md_inode_store *s,const struct md_fs_request *request,s
     if(!r) r=mdi_fd(s,request->directory[0],&node);
     const struct md_identity *ids=s->identity;
     if(!r && write) r=mdi_setattr_permission(s,&node,request,ids);
+    /* Default ACLs are catalogued; native records carry only access ACLs. */
+    if(!r && write && node.native && node.kind==S_IFDIR && request->mode==MD_ACL_DEFAULT) r=mdi_leaf_promote(s,&node);
     if(!r && write && !node.native) r=mdi_write(s);
     if(!r && write) r=mdi_overlay_setattr(s,&node,request);
     if(!r && write && !ids) r=-ENOTSUP;

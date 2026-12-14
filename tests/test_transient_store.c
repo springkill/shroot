@@ -233,6 +233,18 @@ static void reconfiguration(int parent) {
     int status;
     /* EVENT_WAIT: independent connection closes after observing writable. */
     assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+    /* Writers inside native directory trees are excluded the same way. */
+    struct md_identity root=md_identity_new(0,0); s->identity=&root;
+    int top=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(top>=0);
+    assert(!md_inode_import_metadata(s,top,0,0,0755) && !close(top));
+    assert(!md_inode_mkdir(s,-1,"/tree",0755) && !md_inode_mkdir(s,-1,"/tree/nested",0755));
+    fd=md_inode_create(s,-1,"/tree/nested/file",0600); assert(fd>=0);
+    struct mdi_location loc;
+    assert(!mdi_begin(s,0) && !mdi_walk(s,-1,"/tree/nested",MDI_NOFOLLOW,0,&loc) && !mdi_finish(s,0));
+    assert(loc.node.native);
+    assert(md_inode_store_reconfigure(s,1)==-EBUSY && !close(fd));
+    assert(!md_inode_store_reconfigure(s,1) && !md_inode_store_reconfigure(s,0));
+    s->identity=NULL; md_identity_release(&root);
     md_inode_store_close(s);
     assert(!entries(parent));
     puts("PASS transient superblock: native writer exclusion and live cross-process readonly policy");

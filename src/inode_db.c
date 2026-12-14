@@ -297,6 +297,7 @@ static int read_node(struct md_inode_store *s, sqlite3_stmt *q, struct mdi_node 
     value.gid = (uint32_t)sqlite3_column_int64(q, 14);
     value.acl_mask = (unsigned)sqlite3_column_int(q, 15);
     value.rdev = (dev_t)sqlite3_column_int64(q, 17);
+    value.root_leaves = sqlite3_column_int(q, 18);
     if (value.source < 0 || value.source >= MDI_SOURCES) r = -EIO;
     if (!r && value.kind != S_IFDIR && value.kind != S_IFREG && value.kind != S_IFLNK
             && value.kind != S_IFSOCK && value.kind != S_IFIFO
@@ -311,7 +312,7 @@ static int read_node(struct md_inode_store *s, sqlite3_stmt *q, struct mdi_node 
 int mdi_query_acquire(struct md_inode_store *s, enum mdi_query slot, sqlite3_stmt **out) {
     /* Namespace and virtual ownership share one transaction snapshot. Sizes
      * and data timestamps remain properties of the native open description. */
-#define NODE_COLUMNS "o.object,o.kind,o.device,o.inode,o.parent,o.name_count,o.directory_count,o.backing,o.shared,o.logical_inode,o.source,o.logical_device,o.mode,o.uid,o.gid,o.acl_mask,o.scope,o.rdev"
+#define NODE_COLUMNS "o.object,o.kind,o.device,o.inode,o.parent,o.name_count,o.directory_count,o.backing,o.shared,o.logical_inode,o.source,o.logical_device,o.mode,o.uid,o.gid,o.acl_mask,o.scope,o.rdev,o.root_leaves"
     static const char *const sql[MDI_QUERY_COUNT] = {
         [MDI_NODE] = "SELECT " NODE_COLUMNS " FROM objects o WHERE o.object=?1",
         [MDI_FD] = "SELECT " NODE_COLUMNS " FROM objects o JOIN backings b ON b.object=o.object "
@@ -551,11 +552,13 @@ int mdi_fstat_origin(struct md_inode_store *s, int fd, struct mdi_node *node, st
     /* The pipe is the data endpoint. Named FIFO metadata, including times,
      * belongs to its backing inode just as it does for path-based stat. */
     if (!r && S_ISFIFO(st->st_mode) && node->kind==S_IFIFO) return mdi_stat(s,node,st);
-    if (r==-EXDEV && native_leaf && S_ISREG(st->st_mode) && st->st_nlink<=1) {
+    if (r==-EXDEV && native_leaf && S_ISREG(st->st_mode) && st->st_nlink<=1 && (st->st_mode&S_ISVTX)) {
         /* The retained pin proves membership, not metadata. A catalogue entry
-         * above takes precedence after hardlink/OCI/COW promotion. */
+         * above takes precedence after hardlink/OCI/COW promotion. A record
+         * is self-contained; a selector-less owner is inherited from the
+         * current parent, which only the descriptor path below identifies. */
         unsigned acl=0;
-        r=mdi_native_project(fd,st,&acl);
+        r=mdi_native_project(fd,st,&acl,NULL);
         if (!r) *node=(struct mdi_node){.native=1,.descriptor=fd+1,.kind=S_IFREG,
             .device=st->st_dev,.inode=st->st_ino,.logical_device=st->st_dev,.logical_inode=st->st_ino,
             .links=st->st_nlink,.attached=!!st->st_nlink,.mode=st->st_mode&07777,.uid=st->st_uid,.gid=st->st_gid,
@@ -578,9 +581,15 @@ void mdi_stat_project_type(const struct mdi_node *node,struct stat *st) {
     if (node->kind == S_IFLNK) { st->st_rdev = 0; if (node->rdev) { st->st_size = (off_t)node->rdev; st->st_blocks = 0; } }
 }
 void mdi_stat_project(const struct mdi_node *node,struct stat *st) {
+    /* A catalogue directory's backing contains only native entries, so its
+     * physical subdirectories are native child directories. A backing
+     * filesystem without directory link counts (btrfs reports 1) adds none. */
+    nlink_t links=node->links;
+    if (node->kind==S_IFDIR && !node->native && links && !node->shared && S_ISDIR(st->st_mode) && st->st_nlink>2)
+        links+=st->st_nlink-2;
     mdi_stat_project_type(node,st);
     if (node->mode >= 0) { st->st_mode = node->kind | node->mode; st->st_uid = node->uid; st->st_gid = node->gid; }
-    st->st_nlink = node->links; st->st_ino = node->logical_inode; st->st_dev = node->logical_device;
+    st->st_nlink = links; st->st_ino = node->logical_inode; st->st_dev = node->logical_device;
 }
 int mdi_stat(struct md_inode_store *s, const struct mdi_node *node, struct stat *st) {
     int r = mdi_backing_stat(s, node, st);
@@ -854,7 +863,7 @@ void md_inode_store_close(struct md_inode_store *s) {
     if (s->watch_presence >= 0) close(s->watch_presence);
     md_inode_lifetime_release(s->lifetime);
     mdi_path_cache_destroy(s);
-    free(s->read_cache); free(s);
+    free(s->read_cache); free(s->objects_path); free(s->native_cache); free(s);
 }
 #ifdef MD_INODE_TESTING
 void md_inode_observe(struct md_inode_store *s, void (*observer)(enum md_inode_checkpoint, void *), void *context) {
@@ -884,7 +893,7 @@ int md_inode_audit(struct md_inode_store *s, struct md_inode_audit *audit) {
         "WHERE n.parent=p.parent AND n.name=p.name AND n.object=o.object)))) LIMIT 1", &q);
     if (!r && mdi_step(s, q) != SQLITE_DONE) r = -EIO;
     sqlite3_finalize(q); q = NULL;
-    if (!r) r = mdi_prepare(s, "SELECT object,kind,device,inode,parent,name_count,directory_count,backing,shared,logical_inode,source,logical_device,mode,uid,gid,acl_mask,scope,rdev FROM objects", &q);
+    if (!r) r = mdi_prepare(s, "SELECT object,kind,device,inode,parent,name_count,directory_count,backing,shared,logical_inode,source,logical_device,mode,uid,gid,acl_mask,scope,rdev,root_leaves FROM objects", &q);
     while (!r) {
         struct mdi_node node;
         r = read_node(s, q, &node);

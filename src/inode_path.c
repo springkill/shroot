@@ -30,7 +30,7 @@ int mdi_path_step(struct md_inode_store *s, const struct mdi_node *current,
     if (!strcmp(name,".") || (!strcmp(name,"..") && !strcmp(current->id,mdi_root(s)))) {
         *next=*current;
     } else if (!strcmp(name,"..")) {
-        r=mdi_node(s,current->parent,next);
+        r=mdi_parent(s,current,next);
     } else {
         r=mdi_lookup(s,current,name,next,attributes,pin);
         if (r) return r;
@@ -204,7 +204,7 @@ int mdi_ancestor(struct md_inode_store *s, const char *ancestor, const char *chi
 static int path_name(struct md_inode_store *s, const struct mdi_node *node, struct mdi_path_name *name) {
     if (node->native) {
         strcpy(name->parent,node->parent);
-        strcpy(name->name,strchr(node->backing,'/')+1);
+        strcpy(name->name,strrchr(node->backing,'/')+1);
         name->ambiguous=0; return 0;
     }
     int directory=node->kind==S_IFDIR;
@@ -240,6 +240,8 @@ static int directory_path(struct md_inode_store *s, struct mdi_node node, char *
     char path[PATH_MAX] = "";
     while (!r && strcmp(node.id, mdi_root(s))) {
         if (!strcmp(node.id, s->lifetime->scope)) return -ENOENT;
+        /* A removed native directory keeps no parent edge. */
+        if (node.native && !node.attached) return -ENOENT;
         struct mdi_path_name name;
         r=path_name(s,&node,&name);
         if (!r) {
@@ -250,7 +252,7 @@ static int directory_path(struct md_inode_store *s, struct mdi_node node, char *
                 memcpy(path+1,name.name,n);
             }
         }
-        if (!r) r = mdi_node(s, node.parent, &node);
+        if (!r) r = mdi_parent(s, &node, &node);
     }
     if (!r) {
         if (!*path) strcpy(path, "/");
@@ -380,7 +382,10 @@ int mdi_node_path(struct md_inode_store *s, const struct mdi_node *source, char 
         struct mdi_path_name name;
         r=path_name(s,&node,&name);
         if (!r && name.ambiguous) r=-ENOTSUP;
-        if (!r) { strcpy(location.name,name.name); r=mdi_node(s,name.parent,&location.parent); }
+        if (!r) {
+            strcpy(location.name,name.name);
+            r=node.native ? mdi_parent(s,&node,&location.parent) : mdi_node(s,name.parent,&location.parent);
+        }
         if (!r) r = mdi_location_path(s, &location, out, size);
         if (!r && !node.links) {
             size_t length = strlen(out);

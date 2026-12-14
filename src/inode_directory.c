@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -61,8 +62,10 @@ static int directory(struct md_inode_store *s, int fd, struct mdi_node *node, in
 static int native_entries(struct md_inode_store *s,const struct mdi_node *node,void *out,
         size_t capacity,size_t *used,int64_t start,int64_t *offset) {
     if (node->mode<0) return 0;
+    /* Mappings are plain values; a native tree shares its catalogue anchor's. */
+    const char *owner=node->native ? node->anchor : node->id;
     int64_t position;
-    int r=cookie(s,node->id,start,0,&position);
+    int r=cookie(s,owner,start,0,&position);
     int fd=r ? -1 : mdi_backing_open(s,node,O_RDONLY|O_DIRECTORY);
     if (!r && fd<0) r=fd;
     if (!r) r=md_directory_seek_exact(fd,position);
@@ -78,22 +81,22 @@ static int native_entries(struct md_inode_store *s,const struct mdi_node *node,v
             const char *name=(const char *)buffer+at+offsetof(struct md_directory_entry,name);
             at+=entry.size;
             if (!strcmp(name,".") || !strcmp(name,"..")) continue;
-            int regular=entry.type==DT_REG;
-            if (entry.type==DT_UNKNOWN) {
+            int type=entry.type;
+            if (type==DT_UNKNOWN) {
                 struct stat st;
                 if (fstatat(fd,name,&st,AT_SYMLINK_NOFOLLOW)) { r=-errno; break; }
-                regular=S_ISREG(st.st_mode);
+                type=S_ISREG(st.st_mode) ? DT_REG : S_ISDIR(st.st_mode) ? DT_DIR : S_ISLNK(st.st_mode) ? DT_LNK : DT_UNKNOWN;
             }
-            if (!regular) { r=-EIO; break; }
+            if (type!=DT_REG && type!=DT_DIR && type!=DT_LNK) { r=-EIO; break; }
             size_t size=md_directory_record_size(length);
             if (capacity-*used<size) {
                 if (!*used) r=-EINVAL;
                 goto done;
             }
             int64_t next;
-            r=cookie(s,node->id,entry.next,1,&next);
+            r=cookie(s,owner,entry.next,1,&next);
             if (!r) {
-                *used+=md_directory_record_write((char *)out+*used,capacity-*used,name,length,entry.inode,next,DT_REG);
+                *used+=md_directory_record_write((char *)out+*used,capacity-*used,name,length,entry.inode,next,(uint8_t)type);
                 *offset=next;
                 if (capacity-*used<md_directory_record_size(1)) goto done;
             }
@@ -124,17 +127,31 @@ static ssize_t read_entries(struct md_inode_store *s, int fd, void *out, size_t 
     size_t used = 0;
     while (!r && offset < 2) {
         struct mdi_node entry = node;
-        if (offset==1 && strcmp(node.id,mdi_root(s))) r=mdi_node(s,node.parent,&entry);
+        uint64_t inode = node.logical_inode;
+        /* A native parent's inode is its physical inode; no chain walk. */
+        const char *slash = node.native ? strrchr(node.backing,'/') : NULL;
+        if (offset==1 && slash && slash-node.backing>32) {
+            char parent[NAME_MAX+34];
+            memcpy(parent,node.backing,(size_t)(slash-node.backing)); parent[slash-node.backing]=0;
+            struct stat st;
+            if (fstatat(s->objects,parent,&st,AT_SYMLINK_NOFOLLOW)) r=-errno;
+            else inode=st.st_ino;
+        } else if (offset==1 && strcmp(node.id,mdi_root(s))) {
+            r=mdi_parent(s,&node,&entry);
+            inode=entry.logical_inode;
+        }
         if (r) break;
         size_t n = md_directory_record_write((char *)out + used, capacity-used, offset ? ".." : ".",
-            offset ? 2 : 1, entry.logical_inode, offset+1, DT_DIR);
+            offset ? 2 : 1, inode, offset+1, DT_DIR);
         if (!n) { if (!used) r = -EINVAL; break; }
         used += n; ++offset;
         if (capacity-used<md_directory_record_size(1)) break;
     }
     sqlite3_stmt *q = NULL;
     int64_t native_start=offset>=NATIVE_BASE ? offset : -1;
-    if (!r && offset>=2 && offset<NATIVE_BASE && (!used || capacity-used>=md_directory_record_size(1)))
+    /* A native directory has only physical entries. */
+    if (!r && node.native && offset>=2 && offset<NATIVE_BASE) native_start=NATIVE_BASE;
+    else if (!r && offset>=2 && offset<NATIVE_BASE && (!used || capacity-used>=md_directory_record_size(1)))
         r=mdi_query_acquire(s,MDI_READDIR,&q);
     if (!r && q) r = mdi_bind_id(q, 1, node.id);
     if (!r && q) r = mdi_sql_error(sqlite3_bind_int64(q, 2, offset-2));

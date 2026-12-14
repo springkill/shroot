@@ -74,9 +74,10 @@ static int directory_writers(int parent,const char *name,pid_t tid,unsigned dept
         struct stat st;
         if (fstatat(fd,entry->d_name,&st,AT_SYMLINK_NOFOLLOW)) r=-errno;
         else if (S_ISDIR(st.st_mode)) {
-            /* Native leaves live one level below object directories, not in
-             * the flat promoted-object catalogue. The same gate owns both. */
-            r=depth ? -EIO : directory_writers(fd,entry->d_name,tid,depth+1);
+            /* Native entries form trees below object directories, not in
+             * the flat promoted-object catalogue. The same gate owns both;
+             * the backing-length bound limits their depth. */
+            r=depth>NAME_MAX/2 ? -EIO : directory_writers(fd,entry->d_name,tid,depth+1);
         } else r=writer_check(fd,entry->d_name,tid);
     }
     if (closedir(directory) && !r) r=-errno;
@@ -104,7 +105,8 @@ static int writers_check(struct md_inode_store *s,const char *backing) {
     return r ? r : -error;
 }
 int mdi_super_preserve_writer(struct md_inode_store *s,struct mdi_node *node) {
-    if (!node->native || !s->lifetime->temporary || !md_filesystem_temporary(s->lifetime->filesystem_kind)) return 0;
+    if (!node->native || node->kind!=S_IFREG || !s->lifetime->temporary
+            || !md_filesystem_temporary(s->lifetime->filesystem_kind)) return 0;
     /* Temporary superblocks exclude existing writers. Keep a writer's final
      * backing reachable by that rare scan, including after rename-overwrite.
      * Persistent files and unreferenced tmpfs leaves keep native deletion. */
