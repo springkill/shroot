@@ -1031,7 +1031,8 @@ operations.
 The owned sequence is:
 
 1. Prepare a hidden backing and O_PATH pin with the live guest identity, umask
-   and parent policy. No name or CREATE event is visible, and no database
+   and parent policy. Native births are staged in the store's untracked births
+   directory; catalogue births in the backing root. No name or CREATE event is visible, and no database
    snapshot is held across the caller's effect.
 2. The caller opens that pinned object in its own file table. `EMFILE` precedes
    publication. The prepared FD-origin update includes provisional custody,

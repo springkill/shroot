@@ -44,7 +44,9 @@ Physical catalogue-object creation also publishes the corresponding committed
 CREATE before following native OPEN/CLOSE records. The journal retains 65,536 entries plus at
 most one 255-entry trimming batch. A missing range produces `IN_Q_OVERFLOW`.
 Native data events come from retained backing inodes and the flat object directory;
-ordinary guest file reads/writes remain native. Native event batches are bounded
+ordinary guest file reads/writes remain native. A path watch on the births
+staging directory supplies only the move-out cookie that pairs a staged native
+birth with its CREATE; it keeps no descriptor and emits nothing itself. Native event batches are bounded
 so a continuous writer cannot monopolize namespace admission. SQL programs are
 prepared lazily and reused; namespace rows and aliases are not cached.
 

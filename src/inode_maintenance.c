@@ -72,6 +72,8 @@ int mdi_discard_untracked_backings(struct md_inode_store *s) {
         if (!r) r=reset;
     }
     sqlite3_finalize(q); closedir(dir);
+    /* The untracked birth staging directory was discarded with its orphans. */
+    if (s->births>=0) { close(s->births); s->births=-1; }
     int drop=mdi_sql(s,"DROP TABLE IF EXISTS temp.maintenance_backings");
     if (!r) r=drop;
     /* Exclusive maintenance has no live inode custodians. Detached native

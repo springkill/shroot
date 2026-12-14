@@ -34,7 +34,19 @@ int md_inode_runtime_prepare(struct md_inode_store *s) {
     return s->write_transaction ? mdi_commit(s,r) : mdi_finish(s,r);
 }
 
+static void permission_project(const struct mdi_node *node,struct stat *st) {
+    *st=(struct stat){.st_mode=node->kind|node->mode,.st_uid=node->uid,.st_gid=node->gid,
+        .st_nlink=node->links,.st_dev=node->logical_device,.st_ino=node->logical_inode};
+}
 int mdi_permission_stat(struct md_inode_store *s,const struct mdi_node *node,struct stat *st) {
+    /* A native directory's permissions are its physical attributes, which
+     * only a gate holder changes. A node observed by this same operation under
+     * the gate is still current; an older node takes a new observation. */
+    if (s->locked && node->native && node->kind==S_IFDIR && node->mode>=0
+            && node->observed && node->observed==s->operation_serial) {
+        permission_project(node,st);
+        return 0;
+    }
     if (!s->locked || node->native || node->descriptor
             || node->kind!=S_IFDIR || node->mode<0 || strlen(node->backing)!=32)
         return mdi_stat(s,node,st);
@@ -63,8 +75,7 @@ int mdi_permission_stat(struct md_inode_store *s,const struct mdi_node *node,str
     } else if (s->statistics) ++s->statistics->directory_check_hits;
     /* Only permission callers use this projection. User-visible stat, native
      * attributes and ordinary file IO always take their own current snapshot. */
-    *st=(struct stat){.st_mode=node->kind|node->mode,.st_uid=node->uid,.st_gid=node->gid,
-        .st_nlink=node->links,.st_dev=node->logical_device,.st_ino=node->logical_inode};
+    permission_project(node,st);
     return 0;
 }
 static int permission_observed(struct md_inode_store *s,const struct mdi_node *node,int mode,
@@ -198,10 +209,13 @@ int mdi_metadata(struct md_inode_store *s, const struct mdi_node *node, uint32_t
     if (node->native) {
         struct mdi_native_owner owner;
         int r=mdi_leaf_owner(s,node,&owner);
-        int fd=r ? -1 : mdi_backing_open(s,node,O_PATH);
+        /* A borrowed descriptor already pins this inode; reopening it would
+         * only add an OPEN notification and another descriptor. */
+        int borrowed=node->descriptor>0;
+        int fd=r ? -1 : borrowed ? node->descriptor-1 : mdi_backing_open(s,node,O_PATH);
         if (!r && fd<0) r=fd;
         if (!r) r=mdi_native_metadata(fd,uid,gid,mode,!s->lifetime->temporary,&owner);
-        if (fd>=0) close(fd);
+        if (fd>=0 && !borrowed) close(fd);
         return r;
     }
     sqlite3_stmt *q = NULL;
