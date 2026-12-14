@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "process_memory.h"
 #include "cli_library.h"
 #include "attachment_option.h"
 #include "launch_usage.h"
@@ -197,6 +198,7 @@ static void usage(void) {
     launch_usage();
 }
 int main(int argc, char **argv) {
+    md_process_memory_policy();
     if (argc == 1) { usage(); return 2; }
     char runtime[PATH_MAX]; const char *directory = NULL, *parent = NULL, *library = NULL;
     int at = 1, r = 0;

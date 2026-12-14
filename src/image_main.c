@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "process_memory.h"
 #include "image_io.h"
 #include "image_tar_reader.h"
 #include "image_import.h"
@@ -123,6 +124,7 @@ static int client_message(unsigned phase, int error) {
     return n == sizeof(message) ? 0 : n < 0 ? -errno : -EIO;
 }
 int main(int argc, char **argv) {
+    md_process_memory_policy();
     int client = argc > 1 && !strcmp(argv[1], SHROOT_CLIENT_OPTION);
     int r = 0;
     if (client) {

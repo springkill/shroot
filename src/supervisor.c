@@ -2,6 +2,7 @@
 #ifdef MD_KERNEL_TESTING
 #include "kernel_profile.h"
 #endif
+#include "process_memory.h"
 #include "cgroup.h"
 #include "launch_resources.h"
 #include "descriptor_inode.h"
@@ -697,6 +698,7 @@ int main(int argc, char **argv) {
 #ifdef MD_KERNEL_TESTING
     int kernel_profile=md_test_kernel_profile_prepare(argc,argv);
 #endif
+    md_process_memory_policy();
     native_uid=getuid();
     CHECK(argc >= 2 && md_launch_identity(native_uid, geteuid(), getgid(), getegid()));
     struct sigaction host_failure={.sa_sigaction=supervisor_sigsys,.sa_flags=SA_SIGINFO|SA_RESETHAND};
