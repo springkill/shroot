@@ -124,6 +124,13 @@ static void historical(const char *path,int revision,struct stat *file) {
     int fd=openat(objects,file_id,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600); assert(fd>=0);
     assert(write(fd,"contents",8)==8 && !fstat(fd,file)); close(fd);
     struct stat directory; assert(!fstatat(objects,root_id,&directory,0));
+    /* A user directory holding a selector-less leaf: before revision 8 such
+     * leaves were root-owned regardless of their directory. */
+    static const char home_id[]="33333333333333333333333333333333";
+    assert(!mkdirat(objects,home_id,0700));
+    struct stat home; assert(!fstatat(objects,home_id,&home,0));
+    int user=openat(objects,home_id,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(user>=0);
+    fd=openat(user,"plain",O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600); assert(fd>=0); close(fd); close(user);
     /* Inventory durable before revision 7 remains regular-file inventory. */
     fd=openat(objects,"22222222222222222222222222222222",O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
     assert(fd>=0); close(fd);
@@ -161,6 +168,14 @@ static void historical(const char *path,int revision,struct stat *file) {
         assert(sqlite3_clear_bindings(q)==SQLITE_OK);
     }
     assert(sqlite3_finalize(q)==SQLITE_OK);
+    assert(sqlite3_prepare_v2(db,"INSERT INTO objects(object,kind,device,inode,parent,backing,logical_inode,logical_device,scope,mode,uid,gid) "
+        "VALUES(?1,16384,?2,?3,?4,?1,?3,?2,?4,493,1000,1000)",-1,&q,NULL)==SQLITE_OK);
+    assert(sqlite3_bind_text(q,1,home_id,-1,SQLITE_STATIC)==SQLITE_OK);
+    assert(sqlite3_bind_int64(q,2,home.st_dev)==SQLITE_OK && sqlite3_bind_int64(q,3,home.st_ino)==SQLITE_OK);
+    assert(sqlite3_bind_text(q,4,root_id,-1,SQLITE_STATIC)==SQLITE_OK);
+    assert(sqlite3_step(q)==SQLITE_DONE && sqlite3_finalize(q)==SQLITE_OK);
+    assert(sqlite3_exec(db,"INSERT INTO names(parent,name,object) VALUES('00000000000000000000000000000000',x'686f6d65','33333333333333333333333333333333')",
+        NULL,NULL,NULL)==SQLITE_OK);
     assert(sqlite3_exec(db,"INSERT INTO inode_views(scope,kind) VALUES('00000000000000000000000000000000',0);"
         "INSERT INTO names(parent,name,object) VALUES('00000000000000000000000000000000',x'66696c65','11111111111111111111111111111111'),"
         "('00000000000000000000000000000000',x'616c696173','11111111111111111111111111111111');"
@@ -203,6 +218,11 @@ static void baseline(const char *path,int revision,struct md_inode_store *fresh)
     same_schema(fresh->db,s->db);
     assert(scalar(s,"SELECT kind FROM allocation_reserve WHERE backing='22222222222222222222222222222222'")==S_IFREG);
     if (revision>=2) native_value(s);
+    /* Revision 8 keeps earlier selector-less leaves of non-root directories root-owned. */
+    assert(scalar(s,"SELECT root_leaves FROM objects WHERE object='33333333333333333333333333333333'")==1);
+    assert(!scalar(s,"SELECT root_leaves FROM objects WHERE object='00000000000000000000000000000000'"));
+    struct stat plain; assert(!md_inode_stat(s,-1,"home/plain",0,&plain));
+    assert(!plain.st_uid && !plain.st_gid && (plain.st_mode&07777)==0600);
     md_inode_store_close(s);
     printf("PASS frozen format-17 revision-%d: contents, identities and fresh/upgraded schema equivalence\n",revision);
 }

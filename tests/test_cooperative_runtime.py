@@ -38,6 +38,7 @@ def main():
                                   ('test_mounts', suite.base + '/mounts'),
                                   ('test_publication', suite.base + '/publication'),
                                   ('test_native_leaf', suite.base + '/native-leaf'),
+                                  ('test_native_tree', suite.base + '/native-tree'),
                                   ('test_interception_buffers', suite.base + '/buffers'),
                                   ('test_mapping_reader', suite.base + '/mapping-reader'),
                                   ('test_task_memory', suite.base + '/task-memory'),
@@ -71,6 +72,7 @@ def main():
             suite.command([suite.base + '/mounts', suite.base + '/mount-store'], timeout=120)
             suite.command([suite.base + '/publication', suite.base + '/publication-store'], timeout=120)
             suite.command([suite.base + '/native-leaf', suite.base + '/leaf-store'], timeout=120)
+            suite.command([suite.base + '/native-tree', suite.base + '/tree-store'], timeout=120)
             suite.command([suite.base + '/buffers'], timeout=90)
             suite.command([suite.base + '/dispatch', suite.base + '/dispatch-store'], quiet=True, timeout=120)
             output = suite.command([suite.base + '/dispatch', '--broker-directory',

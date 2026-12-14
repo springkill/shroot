@@ -106,7 +106,7 @@ unlink, including stale listeners; existing connections survive unlink/rebind.
 Format 17 is the compatibility baseline. SQLite `application_id=0x53485254`
 identifies Shroot, `user_version=17` identifies the storage family, and the
 `properties` row `schema-revision` identifies the metadata revision (initially 1,
-currently 7). Revision 2 adds native-publication intents and large directory-cookie
+currently 8). Revision 2 adds native-publication intents and large directory-cookie
 mappings. Revision 3 replaces fixed overlay-attribute slots with named logical
 xattrs, preserving existing overlay values and tombstones. Guest `trusted.*`
 attributes use the same inode identity and guest capability checks; they do not
@@ -120,6 +120,10 @@ Revision 7 types allocation inventory (regular files, empty directories and
 symlink carriers) and adds `symlink_targets`. A symlink carrier is an empty
 regular backing; its target is catalogued and `objects.rdev` mirrors the target
 length, so a native symlink keeps rdev zero. Existing inventory remains regular.
+Revision 8 adds `objects.root_leaves`. It is set for directories that were not
+root-owned before the upgrade, whose selector-less leaves remained root-owned;
+new directories have selector-less entries inherit their owner (see
+[native directory trees](#native-directory-trees)).
 These revisions do not move installed
 data or change image import identity.
 Admission validates those markers before current-schema namespace queries or
@@ -322,16 +326,62 @@ catalogue allocator. Inspection does not probe or mutate. Trusted tree imports
 using physical permissions use the catalogue allocator; OCI metadata
 and directories created with guest credentials use virtual permissions.
 
-An eligible private regular leaf (logical UID/GID zero, owner-readable/writable,
-no sticky or set-ID bits) uses its native name and mode. Create, stat, ordinary
-chmod, rename and unlink need no SQL writes, metadata xattr or forced synchronization.
-Other ownership/modes use the same native-name representation with sparse
-metadata. Creation prepares a private backing, installs its selector and complete
+A selector-less native entry has its directory's logical owner (root for a
+catalogue directory with `root_leaves`) and uses its native name and mode. A
+regular leaf qualifies when owner-readable/writable without sticky or set-ID bits;
+create, stat, ordinary chmod, rename and unlink need no SQL writes, metadata xattr
+or forced synchronization. Other ownership/modes use the same native-name
+representation with sparse metadata. Creation prepares a private backing, installs its selector and complete
 metadata, syncs it once, then atomically publishes the name with
 `RENAME_NOREPLACE`. Interrupted preparation leaves only an untracked backing for
 existing maintenance to collect, never a visible file with incomplete permissions.
 These creates also need no SQL writes. Parents with default ACLs or physical
 permissions still use the catalogue allocator.
+
+### Native Directory Trees
+
+Guest directories and symlinks created below a catalogue directory are physical
+entries of its backing, at any depth, with no SQL rows. Every native entry keeps
+the catalogue directory as its anchor: its backing is `<anchor>/<relative path>`
+and its identity is the scope-qualified device/inode identity of native leaves.
+A plain directory (inherited owner, owner rwx, no special bits) is one `mkdirat`
+and a symlink with the inherited owner is one `symlinkat`; neither syncs. A
+directory with another owner or mode is prepared privately with its record and
+selector, synchronized once, then renamed into place. Another symlink owner, a
+backing path that would reach `NAME_MAX+34` bytes and any non-leaf type (FIFO,
+socket, device) promote the native parent chain top-down and continue in the
+catalogue. Overlays, physical-permission parents and default-ACL parents keep
+catalogue directories.
+
+A selector-less entry has no owner of its own. Before a directory changes owner,
+`mdi_leaf_pin_children` records the current owner on its inheriting children
+with one `syncfs` before selecting them; symlink children are promoted. A
+rename to a directory with another owner records the moved entry's owner first.
+Unlink does not; an unlinked selector-less entry resolves its owner through its
+former parent while that directory exists, otherwise it reports root.
+
+Lookup walks components from the anchor with `fstatat`; `..` of a native
+directory is its physical parent, and open descriptors resolve their current path
+through `/proc`. A connection remembers the parent each descriptor walk observed,
+keyed by device/inode. The entry is used only while the descriptor's path and
+the parent's identity are unchanged, so later operations on the same directory
+cost one parent `fstatat` instead of a walk; the entry's own attributes and
+record are always read anew. Its inherited owner stays exact because changing a
+directory's owner first pins its children. That pin retires remembered entries
+locally and increments the `native-owner-epoch` property, whose catalogue write
+retires them in other connections. Native renames, exchanges and replacements are single kernel
+renames: the kernel enforces emptiness and cycles, after a backing-prefix check
+rejects a move into the directory itself. A directory rename that would lengthen
+its backing promotes it instead, so descendants cannot exceed the backing bound.
+Promotion keeps inode identity, modes and descriptors; it moves the top native
+directory into the catalogue, and its subtree becomes native below the new anchor.
+Snapshots, backups and overlays materialize complete native trees first.
+
+A catalogue directory's link count adds its backing's physical subdirectories. On
+a filesystem without directory link counts (btrfs reports 1), native directories
+report 1 and catalogue counts exclude native subdirectories. A watch on a native
+directory stays physical, without promotion: its child names and self events are
+the kernel's, and self deletion follows the last reference as in Linux.
 
 Writable overlays share admitted upper-directory bodies with their merged
 projection. `inode_overlay_native.c` admits native births and renames only when
@@ -457,6 +507,12 @@ native identity, admission rejection and zero steady-state journal queries.
 Sixteen additional overlay SIGKILL cases cross four publication boundaries,
 upper/merged initiation and live/cold recovery; they verify retained identities,
 both projections and absence of false namespace events.
+`test_native_tree` covers native directory and symlink trees: zero catalogue
+writes for creation, lookup, enumeration, rename, exchange and removal; owner
+inheritance, chown pinning and legacy `root_leaves` directories; top-down
+promotion with retained identities and descriptors; in-place watches;
+materialization; reconnect; backing-length fallbacks; and remembered
+descriptor resolution across owner changes, pinning and moves in two connections.
 `test_native_leaf` covers 1024 ordinary native cycles with zero xattr/sync calls,
 FD/mmap identity after deletion and pathname reuse, O_PATH metadata, returning to
 implicit metadata, four SIGKILL points and four IO-failure points in the first
@@ -567,8 +623,9 @@ are not reused after deletion. Enumeration uses an indexed database read snapsho
 per batch; changes between batches have ordinary non-snapshot traversal semantics.
 An undersized first-record buffer fails without advancing the cursor. A successful
 batch publishes the last returned record's cookie; EOF leaves that cookie intact.
-Enumeration visits catalogue names, then native leaves using a separate temporary
-directory description. Large host cookies use persistent store-wide mappings;
+Enumeration visits catalogue names, then native entries using a separate temporary
+directory description; a native directory has only the native phase. Large host
+cookies use persistent store-wide mappings, keyed by the native tree's anchor;
 small cookies encode directly. Published offsets stay below INT32_MAX for F2FS
 directory-seek compatibility; exhausted cookie ranges fail with EOVERFLOW. These
 mappings preserve saved positions across reconnect and cold SCM transfer, rather

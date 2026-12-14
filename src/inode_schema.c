@@ -64,8 +64,15 @@ int md_inode_store_format(void) { return 17; }
 #define RESERVE_KIND_SCHEMA \
     "ALTER TABLE allocation_reserve ADD COLUMN kind INTEGER NOT NULL DEFAULT 32768 " \
     "CHECK(kind IN (32768,16384,40960));" SYMLINK_TARGET_SCHEMA
+/* Revision 8 admits native directories and symlinks below catalogued
+ * directories. A selector-less native entry inherits its physical parent's
+ * logical owner. Earlier non-root directories keep root-owned selector-less
+ * leaves; their flag preserves that meaning without rewriting any backing. */
+#define NATIVE_DIRECTORY_UPGRADE \
+    "ALTER TABLE objects ADD COLUMN root_leaves INTEGER NOT NULL DEFAULT 0 CHECK(root_leaves IN (0,1));" \
+    "UPDATE objects SET root_leaves=1 WHERE kind=16384 AND (uid!=0 OR gid!=0);"
 static const char *const revisions[]={PUBLICATION_SCHEMA,XATTR_UPGRADE,DENTRY_UPGRADE,"SELECT 1",DETACHED_XATTR_SCHEMA,
-    RESERVE_KIND_SCHEMA};
+    RESERVE_KIND_SCHEMA,NATIVE_DIRECTORY_UPGRADE};
 const struct mdi_schema_plan mdi_schema_current = {revisions,sizeof(revisions)/sizeof(*revisions)};
 int md_inode_store_revision(void) { return 1 + (int)mdi_schema_current.count; }
 
@@ -215,7 +222,8 @@ int mdi_schema_begin_create(struct md_inode_store *s) {
                 "gid INTEGER NOT NULL DEFAULT 0 CHECK(gid>=0 AND gid<4294967295),"
                 "acl_mask INTEGER NOT NULL DEFAULT 0 CHECK(acl_mask>=0 AND acl_mask<=3),"
                 "scope TEXT NOT NULL CHECK(length(scope)=32),"
-                "rdev INTEGER NOT NULL DEFAULT 0 CHECK(rdev>=0),"
+                /* Matches the text of the revision 8 ADD COLUMN. */
+                "rdev INTEGER NOT NULL DEFAULT 0 CHECK(rdev>=0), root_leaves INTEGER NOT NULL DEFAULT 0 CHECK(root_leaves IN (0,1)),"
                 "UNIQUE(scope,device,inode),CHECK(kind IN (32768,16384,40960,49152,4096,8192,24576)),"
                 "CHECK((kind=16384)=(parent IS NOT NULL))) STRICT;"
             "CREATE TABLE sources(id INTEGER NOT NULL,path TEXT NOT NULL,device INTEGER NOT NULL,inode INTEGER NOT NULL,"

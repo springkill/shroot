@@ -14,8 +14,10 @@ launches watching one store observe each other's committed mutations.
 
 `inode_events.c` records create, link, unlink, rename/exchange and socket-name
 publication for catalogue entries in the same SQLite transaction as the
-corresponding name change. Eligible native leaves emit ordinary kernel events
-from their parent's backing directory, without SQL journal rows.
+corresponding name change. Native leaves and native directory trees emit
+ordinary kernel events from their parent's backing directory, without SQL journal
+rows. A watch on a native directory is a physical watch on that directory; it
+does not promote it, and its self events are the kernel's.
 Move pairs share a nonzero cookie; directory events retain `IN_ISDIR`. Rollback
 cannot expose a name event. Registration establishes its journal cursor while
 holding the store admission lock. A finite native backlog is drained before

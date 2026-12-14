@@ -1,0 +1,423 @@
+#define _GNU_SOURCE
+#include "test_format.h"
+#include "inode_internal.h"
+#include "inode_native.h"
+#include "inode_leaf.h"
+#include "inode_watch.h"
+#include "fs_operation.h"
+#include <assert.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/inotify.h>
+#include <sys/stat.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+
+/* Native directory trees: guest directories and symlinks below a catalogue
+ * directory are physical entries of its backing, with no per-entry SQL. */
+
+static sqlite3_int64 scalar(struct md_inode_store *s,const char *sql) {
+    sqlite3_stmt *q=NULL; assert(sqlite3_prepare_v2(s->db,sql,-1,&q,NULL)==SQLITE_OK);
+    assert(sqlite3_step(q)==SQLITE_ROW); sqlite3_int64 value=sqlite3_column_int64(q,0);
+    assert(sqlite3_finalize(q)==SQLITE_OK); return value;
+}
+static struct md_inode_store *open_store(const char *path,int create) {
+    struct md_inode_store *s=NULL; int r=md_inode_store_open(path,create,&s);
+    if (r) fprintf(stderr,"open %s: %d\n",path,r);
+    assert(!r);
+    return s;
+}
+static struct mdi_node node_at(struct md_inode_store *s,const char *path,int follow) {
+    struct mdi_location loc;
+    assert(!mdi_begin(s,0));
+    assert(!mdi_walk(s,-1,path,follow ? MDI_FOLLOW : MDI_NOFOLLOW,0,&loc));
+    assert(!mdi_finish(s,0));
+    return loc.node;
+}
+static int native(struct md_inode_store *s,const char *path) { return node_at(s,path,0).native; }
+/* Physical backing observation of a native entry. */
+static struct stat physical(struct md_inode_store *s,const char *path) {
+    struct mdi_node node=node_at(s,path,0);
+    struct stat st; assert(!fstatat(s->objects,node.backing,&st,AT_SYMLINK_NOFOLLOW));
+    return st;
+}
+static int recorded(struct md_inode_store *s,const char *path) {
+    struct mdi_node node=node_at(s,path,0);
+    char proc[PATH_MAX]; test_format(proc,sizeof(proc),"/proc/self/fd/%d/%s",s->objects,node.backing);
+    char value[256];
+    return lgetxattr(proc,MDI_NATIVE_METADATA,value,sizeof(value))>0;
+}
+static struct stat attributes(struct md_inode_store *s,const char *path,int flags) {
+    struct stat st; int r=md_inode_stat(s,-1,path,flags,&st);
+    if (r) { fprintf(stderr,"stat %s: %d\n",path,r); abort(); }
+    return st;
+}
+static void owner(struct md_inode_store *s,const char *path,uint32_t uid,uint32_t gid,int flags) {
+    struct md_fs_request q={.operation=MD_FS_CHOWN,.directory={-1,-1},.path={path,NULL},
+        .flags=flags,.attributes={.uid=uid,.gid=gid}};
+    assert(!md_inode_metadata(s,&q));
+}
+static void audit(struct md_inode_store *s) {
+    struct md_inode_audit result; assert(!md_inode_audit(s,&result) && !result.untracked);
+}
+struct entry { char name[NAME_MAX+1]; uint64_t inode; unsigned type; };
+static unsigned entries(struct md_inode_store *s,const char *path,struct entry *out,unsigned capacity) {
+    int fd=md_inode_open(s,-1,path,O_RDONLY|O_DIRECTORY,0); assert(fd>=0);
+    unsigned count=0;
+    union { uint64_t align; char data[512]; } buffer; /* Small batches cross cookie boundaries. */
+    ssize_t n;
+    while ((n=md_inode_getdents(s,fd,buffer.data,sizeof(buffer.data)))>0) {
+        for (ssize_t at=0;at<n;) {
+            const struct { uint64_t ino; int64_t off; unsigned short reclen; unsigned char type; char name[]; } *d=(void *)(buffer.data+at);
+            assert(count<capacity);
+            strcpy(out[count].name,d->name); out[count].inode=d->ino; out[count].type=d->type; ++count;
+            at+=d->reclen;
+        }
+    }
+    assert(!n && !close(fd));
+    return count;
+}
+static const struct entry *find(const struct entry *list,unsigned count,const char *name) {
+    for (unsigned i=0;i<count;++i) if (!strcmp(list[i].name,name)) return &list[i];
+    return NULL;
+}
+
+/* Directory link counts follow the backing filesystem. Without them (btrfs
+ * reports 1), native directories report 1 and catalogue directories count
+ * only catalogue subdirectories. */
+static int counted_links=1;
+static nlink_t directory_links(nlink_t counted) { return counted_links ? counted : 1; }
+static nlink_t catalogue_links(nlink_t counted,nlink_t catalogued) { return counted_links ? counted : catalogued; }
+static void trees(const char *path) {
+    struct md_inode_store *s=open_store(path,1);
+    struct md_identity root=md_identity_new(0,0); s->identity=&root;
+    assert(s->native_files);
+    int top=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(top>=0);
+    assert(!md_inode_import_metadata(s,top,0,0,0755)); close(top);
+    nlink_t links=attributes(s,"/",0).st_nlink;
+    sqlite3_int64 objects=scalar(s,"SELECT count(*) FROM objects"),names=scalar(s,"SELECT count(*) FROM names");
+    sqlite3_int64 changes=sqlite3_total_changes64(s->db);
+    assert(!md_inode_mkdir(s,-1,"/a",0755) && !md_inode_mkdir(s,-1,"/a/b",0750) && !md_inode_mkdir(s,-1,"/a/b/c",0700));
+    assert(!md_inode_symlink(s,"b/c",-1,"/a/link"));
+    int fd=md_inode_open(s,-1,"/a/link/file",O_CREAT|O_EXCL|O_RDWR,0640); assert(fd>=0);
+    assert(write(fd,"data",4)==4 && !close(fd));
+    assert(sqlite3_total_changes64(s->db)==changes);
+    assert(scalar(s,"SELECT count(*) FROM objects")==objects && scalar(s,"SELECT count(*) FROM names")==names);
+    assert(native(s,"/a") && native(s,"/a/b") && native(s,"/a/b/c") && native(s,"/a/link") && native(s,"/a/b/c/file"));
+    struct stat st=attributes(s,"/a/b",0);
+    assert(S_ISDIR(st.st_mode) && (st.st_mode&07777)==0750 && !st.st_uid && !st.st_gid && st.st_nlink==directory_links(3));
+    assert(attributes(s,"/",0).st_nlink==catalogue_links(links+1,links) && attributes(s,"/a",0).st_nlink==directory_links(3));
+    st=attributes(s,"/a/link",AT_SYMLINK_NOFOLLOW);
+    assert(S_ISLNK(st.st_mode) && (st.st_mode&07777)==0777 && st.st_size==3 && !st.st_uid);
+    char target[16]; assert(md_inode_readlink(s,-1,"/a/link",target,sizeof(target))==3 && !memcmp(target,"b/c",3));
+    st=attributes(s,"/a/link/file",0);
+    assert(S_ISREG(st.st_mode) && st.st_size==4 && (st.st_mode&07777)==0640);
+    assert(attributes(s,"/a/b/c/../../b/c/file",0).st_ino==st.st_ino);
+    char resolved[PATH_MAX];
+    assert(!md_inode_realpath(s,-1,"/a/link/..",resolved,sizeof(resolved)) && !strcmp(resolved,"/a/b"));
+    puts("PASS native mkdir/symlink/create below a catalogue directory: zero catalogue writes, nested lookup, .. and links");
+
+    struct entry list[16];
+    unsigned count=entries(s,"/a",list,16);
+    assert(count==4 && find(list,count,".") && find(list,count,".."));
+    assert(find(list,count,"b")->type==DT_DIR && find(list,count,"b")->inode==attributes(s,"/a/b",0).st_ino);
+    assert(find(list,count,"link")->type==DT_LNK);
+    assert(find(list,count,"..")->inode==attributes(s,"/",0).st_ino);
+    count=entries(s,"/",list,16);
+    assert(find(list,count,"a") && find(list,count,"a")->type==DT_DIR);
+    count=entries(s,"/a/b/c",list,16);
+    assert(count==3 && find(list,count,"file")->type==DT_REG && find(list,count,"..")->inode==attributes(s,"/a/b",0).st_ino);
+    puts("PASS getdents: native directory and symlink types in catalogue and native directories, with parent inodes");
+
+    int b=md_inode_open(s,-1,"/a/b",O_RDONLY|O_DIRECTORY,0); assert(b>=0);
+    struct stat opened; assert(!md_inode_fstat(s,b,&opened) && opened.st_ino==attributes(s,"/a/b",0).st_ino);
+    assert(!md_inode_path(s,b,resolved,sizeof(resolved)) && !strcmp(resolved,"/a/b"));
+    fd=md_inode_open(s,b,"c/file",O_RDONLY,0); assert(fd>=0);
+    char data[8]; assert(read(fd,data,sizeof(data))==4 && !memcmp(data,"data",4) && !close(fd));
+    assert(!md_inode_stat(s,b,"..",0,&st) && st.st_ino==attributes(s,"/a",0).st_ino);
+    char id[33]; assert(!md_inode_object_id(s,b,id) && !strcmp(id,node_at(s,"/a/b",0).id));
+    puts("PASS native directory descriptors: fstat, relative opens, .., identity and reconstructed path");
+
+    /* Directory renames that keep descendant backings bounded stay physical.
+     * (Enumeration above may map large host cookies.) */
+    changes=sqlite3_total_changes64(s->db);
+    assert(!md_inode_rename(s,-1,"/a/b",-1,"/a/d",0));
+    assert(md_inode_stat(s,-1,"/a/b",0,&st)==-ENOENT);
+    assert(!md_inode_path(s,b,resolved,sizeof(resolved)) && !strcmp(resolved,"/a/d"));
+    assert(md_inode_rename(s,-1,"/a/d",-1,"/a/d/c/i",0)==-EINVAL);
+    assert(!md_inode_rename(s,-1,"/a/d/c",-1,"/c",0));
+    assert(!md_inode_stat(s,-1,"/c/file",0,&st) && st.st_size==4);
+    assert(attributes(s,"/a/d",0).st_nlink==directory_links(2) && attributes(s,"/",0).st_nlink==catalogue_links(links+2,links));
+    assert(!md_inode_rename(s,-1,"/a",-1,"/c",RENAME_EXCHANGE));
+    assert(!md_inode_stat(s,-1,"/a/file",0,&st) && !md_inode_stat(s,-1,"/c/d",0,&st));
+    assert(!md_inode_path(s,b,resolved,sizeof(resolved)) && !strcmp(resolved,"/c/d"));
+    assert(!md_inode_mkdir(s,-1,"/e",0755));
+    assert(md_inode_rename(s,-1,"/e",-1,"/a",0)==-ENOTEMPTY);
+    assert(!md_inode_rename(s,-1,"/c/d",-1,"/e",0));
+    assert(md_inode_unlink(s,-1,"/a",AT_REMOVEDIR)==-ENOTEMPTY && md_inode_unlink(s,-1,"/e",0)==-EISDIR);
+    assert(md_inode_mkdir(s,-1,"/a",0755)==-EEXIST && md_inode_symlink(s,"x",-1,"/a")==-EEXIST);
+    assert(!md_inode_unlink(s,-1,"/e",AT_REMOVEDIR));
+    assert(!md_inode_fstat(s,b,&opened) && !opened.st_nlink);
+    assert(md_inode_path(s,b,resolved,sizeof(resolved))==-ENOENT);
+    assert(md_inode_open(s,b,"new",O_CREAT|O_RDWR,0644)<0);
+    assert(sqlite3_total_changes64(s->db)==changes);
+    close(b);
+    puts("PASS native rename/exchange/replace/rmdir: kernel cycle and emptiness checks, live descriptor paths, removed directories");
+
+    audit(s);
+    md_inode_store_close(s);
+    s=open_store(path,0); s->identity=&root;
+    assert(!md_inode_stat(s,-1,"/a/file",0,&st) && st.st_size==4 && native(s,"/a/file"));
+    assert(attributes(s,"/c/link",AT_SYMLINK_NOFOLLOW).st_size==3);
+    audit(s);
+    md_inode_store_close(s);
+    puts("PASS native trees survive reconnect and keep the catalogue audit clean");
+}
+
+static void ownership(const char *path) {
+    struct md_inode_store *s=open_store(path,1);
+    struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000);
+    s->identity=&root;
+    int top=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(top>=0);
+    assert(!md_inode_import_metadata(s,top,0,0,0755)); close(top);
+    assert(!md_inode_mkdir(s,-1,"/home",0755) && !md_inode_mkdir(s,-1,"/home/user",0755));
+    owner(s,"/home/user",1000,1000,0);
+    assert(recorded(s,"/home/user") && (physical(s,"/home/user").st_mode&07777)==01700);
+    s->identity=&user;
+    sqlite3_int64 changes=sqlite3_total_changes64(s->db);
+    assert(!md_inode_mkdir(s,-1,"/home/user/p",0755) && !md_inode_mkdir(s,-1,"/home/user/p/q",0700));
+    int fd=md_inode_open(s,-1,"/home/user/p/q/f",O_CREAT|O_EXCL|O_RDWR,0644); assert(fd>=0 && !close(fd));
+    assert(!md_inode_symlink(s,"q/f",-1,"/home/user/p/l"));
+    assert(sqlite3_total_changes64(s->db)==changes);
+    const char *inherited[]={"/home/user/p","/home/user/p/q","/home/user/p/q/f","/home/user/p/l"};
+    for (unsigned i=0;i<4;++i) {
+        struct stat st=attributes(s,inherited[i],AT_SYMLINK_NOFOLLOW);
+        assert(st.st_uid==1000 && st.st_gid==1000);
+        if (i<3) assert(!recorded(s,inherited[i]) && !(physical(s,inherited[i]).st_mode&S_ISVTX));
+    }
+    fd=md_inode_open(s,-1,"/home/user/p/q/f",O_RDONLY,0); assert(fd>=0);
+    struct stat st; assert(!md_inode_fstat(s,fd,&st) && st.st_uid==1000 && st.st_gid==1000);
+    puts("PASS selector-less native entries inherit their directory owner: no record, sync or catalogue write");
+
+    s->identity=&root;
+    owner(s,"/home/user/p",2000,2000,0);
+    assert(attributes(s,"/home/user/p",0).st_uid==2000);
+    assert(attributes(s,"/home/user/p/q",0).st_uid==1000 && recorded(s,"/home/user/p/q"));
+    assert(attributes(s,"/home/user/p/q/f",0).st_uid==1000 && !recorded(s,"/home/user/p/q/f"));
+    st=attributes(s,"/home/user/p/l",AT_SYMLINK_NOFOLLOW);
+    assert(S_ISLNK(st.st_mode) && st.st_uid==1000 && !native(s,"/home/user/p/l"));
+    assert(!md_inode_fstat(s,fd,&st) && st.st_uid==1000 && !close(fd));
+    puts("PASS directory chown pins inherited child owners; symlink children are catalogued");
+
+    s->identity=&user;
+    fd=md_inode_open(s,-1,"/home/user/moved",O_CREAT|O_EXCL|O_RDWR,0600); assert(fd>=0 && !close(fd));
+    s->identity=&root;
+    assert(!md_inode_rename(s,-1,"/home/user/moved",-1,"/home/user/p/moved",0));
+    assert(attributes(s,"/home/user/p/moved",0).st_uid==1000 && recorded(s,"/home/user/p/moved"));
+    assert(native(s,"/home/user/p/moved"));
+    fd=md_inode_open(s,-1,"/home/user/rootfile",O_CREAT|O_EXCL|O_RDWR,0644); assert(fd>=0 && !close(fd));
+    assert(attributes(s,"/home/user/rootfile",0).st_uid==0 && recorded(s,"/home/user/rootfile"));
+    /* The catalogued symlink child promoted its parent chain. */
+    assert(!native(s,"/home/user") && native(s,"/home/user/p/q"));
+    assert(!md_inode_mkdir(s,-1,"/home/user/rootdir",0755));
+    assert(attributes(s,"/home/user/rootdir",0).st_uid==0 && !native(s,"/home/user/rootdir"));
+    assert(!md_inode_mkdir(s,-1,"/home/user/p/q/rootdir",0755));
+    st=attributes(s,"/home/user/p/q/rootdir",0);
+    assert(!st.st_uid && (st.st_mode&07777)==0755 && native(s,"/home/user/p/q/rootdir") && recorded(s,"/home/user/p/q/rootdir"));
+    puts("PASS cross-owner rename and foreign births record explicit owners");
+
+    /* Revision 8 keeps root-owned selector-less leaves in older non-root directories. */
+    int saved=s->native_files; s->native_files=0;
+    assert(!md_inode_mkdir(s,-1,"/legacy",0755)); s->native_files=saved;
+    owner(s,"/legacy",1000,1000,0);
+    assert(!native(s,"/legacy") && !scalar(s,"SELECT root_leaves FROM objects WHERE uid=1000 AND kind=16384"));
+    assert(sqlite3_exec(s->db,"UPDATE objects SET root_leaves=1 WHERE uid=1000 AND kind=16384",NULL,NULL,NULL)==SQLITE_OK);
+    md_inode_store_close(s);
+    s=open_store(path,0); s->identity=&root;
+    fd=md_inode_open(s,-1,"/legacy/root",O_CREAT|O_EXCL|O_RDWR,0644); assert(fd>=0 && !close(fd));
+    assert(attributes(s,"/legacy/root",0).st_uid==0 && !recorded(s,"/legacy/root"));
+    s->identity=&user;
+    fd=md_inode_open(s,-1,"/legacy/user",O_CREAT|O_EXCL|O_RDWR,0644); assert(fd>=0 && !close(fd));
+    assert(attributes(s,"/legacy/user",0).st_uid==1000 && recorded(s,"/legacy/user"));
+    assert(!md_inode_mkdir(s,-1,"/legacy/dir",0755) && !native(s,"/legacy/dir"));
+    assert(attributes(s,"/legacy/dir",0).st_uid==1000);
+    s->identity=&root;
+    audit(s);
+    md_inode_store_close(s);
+    puts("PASS legacy directories keep root-owned selector-less leaves; their user subdirectories are catalogued");
+}
+
+/* Descriptor resolution remembers inherited owners; owner changes retire them. */
+static void descriptors(const char *path) {
+    struct md_inode_store *s=open_store(path,1);
+    struct md_identity root=md_identity_new(0,0); s->identity=&root;
+    int top=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(top>=0);
+    assert(!md_inode_import_metadata(s,top,0,0,0755)); close(top);
+    assert(!md_inode_mkdir(s,-1,"/g",0755) && !md_inode_mkdir(s,-1,"/g/p",0755) && !md_inode_mkdir(s,-1,"/g/p/c",0755));
+    owner(s,"/g",1000,1000,0);
+    assert(attributes(s,"/g/p",0).st_uid==0 && attributes(s,"/g/p/c",0).st_uid==0);
+    struct md_inode_store *peer=open_store(path,0); peer->identity=&root;
+    int c=md_inode_open(s,-1,"/g/p/c",O_RDONLY|O_DIRECTORY,0); assert(c>=0);
+    int other=md_inode_open(peer,-1,"/g/p/c",O_RDONLY|O_DIRECTORY,0); assert(other>=0);
+    struct stat st;
+    for (int i=0;i<2;++i) {
+        assert(!md_inode_fstat(s,c,&st) && !st.st_uid);
+        assert(!md_inode_fstat(peer,other,&st) && !st.st_uid);
+    }
+    /* p's owner changes: c is pinned to its old owner. */
+    owner(s,"/g/p",2000,2000,0);
+    assert(!md_inode_fstat(s,c,&st) && !st.st_uid && recorded(s,"/g/p/c"));
+    assert(!md_inode_fstat(peer,other,&st) && !st.st_uid);
+    /* c takes p's new owner and returns to inheriting it. */
+    owner(s,"/g/p/c",2000,2000,0);
+    assert(!recorded(s,"/g/p/c") || !(physical(s,"/g/p/c").st_mode&S_ISVTX));
+    assert(!md_inode_fstat(s,c,&st) && st.st_uid==2000 && st.st_gid==2000);
+    assert(!md_inode_fstat(peer,other,&st) && st.st_uid==2000 && st.st_gid==2000);
+    int f=md_inode_open(s,c,"f",O_CREAT|O_EXCL|O_RDWR,0644); assert(f>=0);
+    assert(!md_inode_fstat(s,f,&st) && !st.st_uid && recorded(s,"/g/p/c/f"));
+    int plain=md_inode_open(s,c,"plain",O_CREAT|O_EXCL|O_RDWR,0644); assert(plain>=0);
+    owner(s,"/g/p/c/plain",2000,2000,0);
+    assert(!md_inode_fstat(s,plain,&st) && st.st_uid==2000);
+    assert(!(physical(s,"/g/p/c/plain").st_mode&S_ISVTX) && !close(plain));
+    /* Moving the directory changes its path and parent. */
+    assert(!md_inode_rename(s,-1,"/g/p/c",-1,"/c",0));
+    assert(!md_inode_fstat(s,c,&st) && st.st_uid==2000 && recorded(s,"/c"));
+    char resolved[PATH_MAX];
+    assert(!md_inode_path(peer,other,resolved,sizeof(resolved)) && !strcmp(resolved,"/c"));
+    close(f); close(c); close(other); md_inode_store_close(peer);
+    puts("PASS remembered descriptor resolution follows owner changes, pinning and moves in every connection");
+
+    /* Trusted metadata import keeps selector-less children's owners, as chown does. */
+    assert(!md_inode_mkdir(s,-1,"/i",0755) && !md_inode_mkdir(s,-1,"/i/child",0755));
+    int i=md_inode_open(s,-1,"/i",O_RDONLY|O_DIRECTORY,0); assert(i>=0);
+    assert(!md_inode_import_metadata(s,i,1000,1000,0755) && !close(i));
+    assert(attributes(s,"/i",0).st_uid==1000 && attributes(s,"/i/child",0).st_uid==0);
+    audit(s);
+    md_inode_store_close(s);
+    puts("PASS trusted metadata import pins inherited child owners");
+}
+static void promotion(const char *path) {
+    struct md_inode_store *s=open_store(path,1);
+    struct md_identity root=md_identity_new(0,0); s->identity=&root;
+    int top=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(top>=0);
+    assert(!md_inode_import_metadata(s,top,0,0,0755)); close(top);
+    assert(!md_inode_mkdir(s,-1,"/p",0755) && !md_inode_mkdir(s,-1,"/p/a",0755));
+    assert(!md_inode_mkdir(s,-1,"/p/a/b",0711) && !md_inode_mkdir(s,-1,"/p/a/b/c",0755));
+    int fd=md_inode_open(s,-1,"/p/a/b/c/f",O_CREAT|O_EXCL|O_RDWR,0644); assert(fd>=0);
+    assert(write(fd,"x",1)==1);
+    assert(!md_inode_symlink(s,"c/f",-1,"/p/a/b/l"));
+    const char *paths[]={"/p","/p/a","/p/a/b","/p/a/b/c","/p/a/b/c/f"};
+    ino_t inodes[5];
+    for (unsigned i=0;i<5;++i) inodes[i]=attributes(s,paths[i],0).st_ino;
+    int watched=md_inode_open(s,-1,"/p/a/b/c",O_RDONLY|O_DIRECTORY,0); assert(watched>=0);
+    int observer=md_inode_watch_create(s,IN_NONBLOCK); assert(observer>=0);
+    int wd=md_inode_watch_add(s,observer,watched,IN_CREATE|IN_DELETE|IN_DELETE_SELF); assert(wd>0);
+    assert(native(s,"/p/a/b/c"));
+    assert(!md_inode_mknod(s,-1,"/p/a/b/fifo",S_IFIFO|0600,0));
+    assert(!native(s,"/p") && !native(s,"/p/a") && !native(s,"/p/a/b") && !native(s,"/p/a/b/fifo"));
+    assert(native(s,"/p/a/b/c") && native(s,"/p/a/b/l"));
+    for (unsigned i=0;i<5;++i) assert(attributes(s,paths[i],0).st_ino==inodes[i]);
+    struct stat st=attributes(s,"/p/a/b",0);
+    assert((st.st_mode&07777)==0711 && st.st_nlink==catalogue_links(3,2));
+    assert(attributes(s,"/p/a/b/l",0).st_ino==inodes[4]);
+    assert(!md_inode_fstat(s,fd,&st) && st.st_ino==inodes[4] && st.st_size==1);
+    char resolved[PATH_MAX];
+    assert(!md_inode_path(s,watched,resolved,sizeof(resolved)) && !strcmp(resolved,"/p/a/b/c"));
+    puts("PASS a catalogue child promotes its native parent chain top-down, retaining identities, modes and descriptors");
+
+    int g=md_inode_open(s,-1,"/p/a/b/c/g",O_CREAT|O_EXCL|O_RDWR,0644); assert(g>=0 && !close(g));
+    assert(!md_inode_mkdir(s,-1,"/p/a/b/c/d",0755));
+    assert(!md_inode_unlink(s,-1,"/p/a/b/c/g",0));
+    assert(native(s,"/p/a/b/c"));
+    union { struct inotify_event align; char data[4096]; } events;
+    ssize_t count=md_inode_watch_read(s,observer,events.data,sizeof(events.data),NULL,NULL); assert(count>0);
+    const unsigned masks[]={IN_CREATE,IN_CREATE|IN_ISDIR,IN_DELETE};
+    const char *names[]={"g","d","g"};
+    unsigned n=0;
+    for (size_t at=0;at<(size_t)count;) {
+        struct inotify_event *e=(void *)(events.data+at); at+=sizeof(*e)+e->len;
+        assert(n<3 && e->wd==wd && e->mask==masks[n] && !strcmp(e->name,names[n])); ++n;
+    }
+    assert(n==3);
+    assert(!md_inode_unlink(s,-1,"/p/a/b/c/d",AT_REMOVEDIR));
+    assert(!md_inode_unlink(s,-1,"/p/a/b/l",0) && !md_inode_unlink(s,-1,"/p/a/b/c/f",0));
+    /* As in Linux, self deletion follows the last reference to the directory. */
+    close(watched); close(fd);
+    assert(!md_inode_unlink(s,-1,"/p/a/b/c",AT_REMOVEDIR));
+    count=md_inode_watch_read(s,observer,events.data,sizeof(events.data),NULL,NULL); assert(count>0);
+    int deleted_self=0;
+    for (size_t at=0;at<(size_t)count;) {
+        struct inotify_event *e=(void *)(events.data+at); at+=sizeof(*e)+e->len;
+        deleted_self|=e->wd==wd && (e->mask&IN_DELETE_SELF);
+    }
+    assert(deleted_self);
+    close(observer);
+    puts("PASS native directory watches stay in place: physical child events and self deletion");
+
+    assert(!md_inode_mkdir(s,-1,"/m",0755) && !md_inode_mkdir(s,-1,"/m/n",0755) && !md_inode_mkdir(s,-1,"/m/n/o",0755));
+    fd=md_inode_open(s,-1,"/m/n/o/f",O_CREAT|O_EXCL|O_RDWR,0644); assert(fd>=0 && !close(fd));
+    assert(!md_inode_symlink(s,"o",-1,"/m/n/l"));
+    ino_t deep=attributes(s,"/m/n/o/f",0).st_ino;
+    assert(!mdi_begin(s,0) && !mdi_leaf_materialize(s) && !mdi_finish(s,0));
+    assert(!native(s,"/m") && !native(s,"/m/n") && !native(s,"/m/n/o") && !native(s,"/m/n/o/f") && !native(s,"/m/n/l"));
+    assert(attributes(s,"/m/n/l/f",0).st_ino==deep);
+    struct entry list[8]; assert(entries(s,"/m/n",list,8)==4);
+    audit(s);
+    md_inode_store_close(s);
+    puts("PASS materialization promotes complete native trees, including symlinks, for snapshots and backups");
+}
+
+static void limits(const char *path) {
+    struct md_inode_store *s=open_store(path,1);
+    struct md_identity root=md_identity_new(0,0); s->identity=&root;
+    int top=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(top>=0);
+    assert(!md_inode_import_metadata(s,top,0,0,0755)); close(top);
+    char name[61]; memset(name,'n',60); name[60]=0;
+    char deep[PATH_MAX]="";
+    unsigned catalogued=0;
+    for (unsigned depth=0;depth<12;++depth) {
+        strcat(deep,"/"); strcat(deep,name);
+        assert(!md_inode_mkdir(s,-1,deep,0755));
+        struct mdi_node node=node_at(s,deep,0);
+        assert(strlen(node.backing)<NAME_MAX+34);
+        catalogued+=!node.native;
+    }
+    assert(catalogued);
+    char file[PATH_MAX]; test_format(file,sizeof(file),"%s/file",deep);
+    int fd=md_inode_open(s,-1,file,O_CREAT|O_EXCL|O_RDWR,0644); assert(fd>=0 && !close(fd));
+    assert(!md_inode_stat(s,-1,file,0,&(struct stat){0}));
+    puts("PASS bounded native backings: deeper directories promote their chain and continue in the catalogue");
+
+    assert(!md_inode_mkdir(s,-1,"/s",0755) && !md_inode_mkdir(s,-1,"/s/t",0755));
+    char long_name[201]; memset(long_name,'l',200); long_name[200]=0;
+    char nested[PATH_MAX]; test_format(nested,sizeof(nested),"/s/t/%s",long_name);
+    assert(!md_inode_mkdir(s,-1,nested,0755) && native(s,nested));
+    char longer[PATH_MAX]; test_format(longer,sizeof(longer),"/s/%sx",long_name);
+    char moved[PATH_MAX]; test_format(moved,sizeof(moved),"%s/%s",longer,long_name);
+    assert(!md_inode_rename(s,-1,"/s/t",-1,longer,0));
+    assert(!native(s,longer) && native(s,moved) && strlen(node_at(s,moved,0).backing)<NAME_MAX+34);
+    audit(s);
+    md_inode_store_close(s);
+    puts("PASS renaming a native directory to a longer backing promotes it instead of exceeding descendant bounds");
+}
+
+int main(int argc,char **argv) {
+    setvbuf(stdout,NULL,_IOLBF,0);
+    assert(argc==2 && argv[1][0]=='/' && !mkdir(argv[1],0700)); umask(0);
+    char store[PATH_MAX];
+    test_format(store,sizeof(store),"%s/probe",argv[1]); assert(!mkdir(store,0700));
+    char child[PATH_MAX]; test_format(child,sizeof(child),"%s/child",store); assert(!mkdir(child,0700));
+    struct stat probe; assert(!stat(store,&probe)); counted_links=probe.st_nlink==3;
+    test_format(store,sizeof(store),"%s/trees",argv[1]); trees(store);
+    test_format(store,sizeof(store),"%s/ownership",argv[1]); ownership(store);
+    test_format(store,sizeof(store),"%s/descriptors",argv[1]); descriptors(store);
+    test_format(store,sizeof(store),"%s/promotion",argv[1]); promotion(store);
+    test_format(store,sizeof(store),"%s/limits",argv[1]); limits(store);
+    return 0;
+}

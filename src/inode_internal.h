@@ -104,6 +104,12 @@ struct md_inode_store {
     char reserve_fresh[MDI_RESERVE_FRESH][33];
     unsigned reserve_fresh_count;
     struct mdi_read_cache *read_cache;
+    /* Physical path of objects, for native descriptor paths. Revalidated by
+     * prefix on every use; recomputed if the library moved. */
+    char *objects_path;
+    /* Native descriptor resolution, see mdi_leaf_descriptor. */
+    struct mdi_native_cache *native_cache;
+    uint64_t native_generation;
     struct mdi_path_cache *path_cache;
     int cache_checked;
     unsigned read_depth;
@@ -136,8 +142,11 @@ int mdi_super_refresh(struct md_inode_store *, sqlite3_int64 version);
 static inline const char *mdi_root(const struct md_inode_store *s) {
     return s->root_id ? s->root_id : s->lifetime->scope;
 }
+/* Native entries form physical trees below a catalogued directory's backing.
+ * Their backing is "<anchor backing>/<relative path>", always shorter than
+ * NAME_MAX+34, and anchor names that catalogued directory. */
 struct mdi_node {
-    char id[33], parent[33], backing[NAME_MAX+34], scope[33];
+    char id[33], parent[33], backing[NAME_MAX+34], scope[33], anchor[33];
     mode_t kind;
     dev_t device, logical_device, rdev;
     ino_t inode, logical_inode;
@@ -146,6 +155,9 @@ struct mdi_node {
     int mode;
     uint32_t uid, gid;
     unsigned acl_mask;
+    /* Selector-less physical children are root-owned instead of inheriting
+     * this directory's logical owner (catalogue directories before revision 8). */
+    int root_leaves;
     /* Native leaves are never cached. A positive descriptor borrows fd+1 only
      * for the enclosing operation, including after unlink or pathname reuse. */
     int native, descriptor;
@@ -235,6 +247,11 @@ int mdi_bind_name(sqlite3_stmt *, int, const char *);
 int mdi_finish(struct md_inode_store *, int);
 int mdi_name_valid(const char *);
 int mdi_node(struct md_inode_store *, const char *, struct mdi_node *);
+/* A multi-path operation promotes at most this many native parent chains,
+ * resolving its paths again after each promotion. */
+#define MDI_PROMOTION_PASSES 2
+/* Directory parent of a directory or native entry; out may alias node. */
+int mdi_parent(struct md_inode_store *, const struct mdi_node *, struct mdi_node *);
 int mdi_super_preserve_writer(struct md_inode_store *,struct mdi_node *);
 int mdi_fd(struct md_inode_store *, int, struct mdi_node *);
 int mdi_fd_membership(struct md_inode_store *, int, struct mdi_node *, int *attached);

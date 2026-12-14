@@ -586,7 +586,7 @@ def main():
         if args.case == "stores":
             names = ("test_mounts", "test_inodes", "test_snapshot", "test_native_mounts", "test_durability")
         if args.case in ("all", "stores"):
-            names += ("test_schema", "test_publication", "test_native_leaf", "test_image_layer", "image")
+            names += ("test_schema", "test_publication", "test_native_leaf", "test_native_tree", "test_image_layer", "image")
         if args.case == "durability":
             names = ("bootstrap", "supervisor", "run", "service")
         if args.case in ("all", "durability"):
@@ -688,6 +688,9 @@ def main():
             check("native leaf ownership", "timeout -k 5 90 " + executable("test_native_leaf")
                   + " " + root + "/native-leaf-unit",
                   "PASS promotion and COW retain private host metadata")
+            check("native directory trees", "timeout -k 5 90 " + executable("test_native_tree")
+                  + " " + root + "/native-tree-unit",
+                  "PASS renaming a native directory to a longer backing promotes it instead of exceeding descendant bounds")
             check("native metadata backup", executable("image") + " backup "
                   + root + "/native-leaf-unit/store " + root + "/native-leaf.tar.zst")
             check("native metadata restore", executable("image") + " restore "
