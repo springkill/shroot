@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "process_memory.h"
 #include "fs_service.h"
 #include "image_catalogue.h"
 #include "launch_identity.h"
@@ -37,6 +38,7 @@ static int import(const char *source, const char *destination, int preserve_owne
 }
 
 int main(int argc, char **argv) {
+    md_process_memory_policy();
     if (!md_launch_identity(getuid(), geteuid(), getgid(), getegid()))
         return 2;
     sigset_t mask; sigemptyset(&mask); sigaddset(&mask, SIGPIPE);

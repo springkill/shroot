@@ -641,7 +641,11 @@ independent of OCI parsing and launch-local directory attachments.
   The SQLite page cache has a demand-grown 8 MiB target per connection; this
   avoids repeatedly reading index pages during broad directory walks without
   reserving that memory for small stores. It is separate from the bounded row
-  cache and does not change schema or invalidation semantics. Reverse directory
+  cache and does not change schema or invalidation semantics. SQLite allocates
+  temporary B-tree page caches and statement journals per execution. Runtime
+  executables give Bionic's allocator the decay interval Android applications
+  receive from zygote, so those freed blocks are reused instead of being
+  returned to the kernel and refaulted on every catalogue mutation. Reverse directory
   lookup uses the object index, not a scan over the parent's children. Mount
   identity from a selected view does not require reconstructing the pathname.
   The exclusive store gate, not a read-only SQLite transaction, keeps catalogue

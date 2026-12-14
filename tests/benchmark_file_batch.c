@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "inode_internal.h"
+#include "process_memory.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -54,6 +55,7 @@ static struct frequency frequency(void) {
     return sample;
 }
 int main(int argc,char **argv) {
+    md_process_memory_policy();
     assert(argc==4 || argc==5);
     unsigned count=(unsigned)strtoul(argv[3],NULL,10);
     assert(count && count<=8192);
