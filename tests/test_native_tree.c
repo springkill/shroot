@@ -302,6 +302,101 @@ static void descriptors(const char *path) {
     md_inode_store_close(s);
     puts("PASS trusted metadata import pins inherited child owners");
 }
+static int change_mode(struct md_inode_store *s,int fd,const char *path,unsigned mode) {
+    struct md_fs_request q={.operation=MD_FS_CHMOD,.directory={fd,-1},.path={path,NULL},.mode=mode};
+    return md_inode_metadata(s,&q);
+}
+static unsigned names_in(int directory,const char *name) {
+    int fd=openat(directory,name,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    if (fd<0) { assert(errno==ENOENT); return 0; }
+    DIR *d=fdopendir(fd); assert(d);
+    unsigned n=0;
+    for (struct dirent *e; (e=readdir(d));) n+=strcmp(e->d_name,".") && strcmp(e->d_name,"..");
+    assert(!closedir(d)); return n;
+}
+static struct md_inode_birth *birth_at(struct md_inode_store *s,int dir,const char *name,int *pin) {
+    struct md_inode_birth *birth=NULL;
+    *pin=md_inode_plan_open(s,dir,name,O_CREAT|O_EXCL|O_RDWR,0644,0,&(struct md_open_completion){0},1,&birth);
+    assert(*pin>=0 && birth);
+    return birth;
+}
+/* Native births are staged outside the flat backing root. Nodes, owners and
+ * permissions observed by one operation are never reused by the next. */
+static void births(const char *path) {
+    struct md_inode_store *s=open_store(path,1);
+    struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000),other=md_identity_new(2000,2000);
+    s->identity=&root;
+    int top=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(top>=0);
+    assert(!md_inode_import_metadata(s,top,0,0,0755)); close(top);
+    assert(!md_inode_mkdir(s,-1,"/b",0755));
+    owner(s,"/b",1000,1000,0);
+    s->identity=&user;
+    assert(!md_inode_mkdir(s,-1,"/b/d",0755) && !md_inode_mkdir(s,-1,"/b/d/e",0755));
+    assert(native(s,"/b/d/e"));
+    int e=md_inode_open(s,-1,"/b/d/e",O_RDONLY|O_DIRECTORY,0); assert(e>=0);
+    int observer=md_inode_watch_create(s,IN_NONBLOCK); assert(observer>=0);
+    assert(md_inode_watch_add(s,observer,e,IN_CREATE|IN_OPEN)>0);
+    unsigned backings=names_in(s->objects,".");
+
+    int pin;
+    struct md_inode_birth *birth=birth_at(s,e,"born",&pin);
+    assert(names_in(s->objects,".")==backings && names_in(s->objects,MDI_BIRTHS)==1);
+    struct stat st; assert(md_inode_stat(s,e,"born",0,&st)==-ENOENT);
+    char proc[64]; test_format(proc,sizeof(proc),"/proc/self/fd/%d",pin);
+    int fd=open(proc,O_RDWR|O_CLOEXEC); assert(fd>=0 && !close(pin));
+    assert(!md_inode_birth_commit(&birth) && !birth);
+    assert(!names_in(s->objects,MDI_BIRTHS) && names_in(s->objects,".")==backings);
+    assert(!md_inode_fstat(s,fd,&st) && st.st_uid==1000 && st.st_gid==1000 && (st.st_mode&07777)==0644);
+    assert(!change_mode(s,fd,NULL,0640) && !md_inode_fstat(s,fd,&st) && (st.st_mode&07777)==0640);
+    assert(!recorded(s,"/b/d/e/born") && !close(fd));
+    union { struct inotify_event align; char data[4096]; } events;
+    ssize_t count=md_inode_watch_read(s,observer,events.data,sizeof(events.data),NULL,NULL); assert(count>0);
+    const unsigned expected[]={IN_CREATE,IN_OPEN}; unsigned n=0;
+    for (ssize_t at=0;at<count;) {
+        struct inotify_event *ev=(void *)(events.data+at); at+=(ssize_t)(sizeof(*ev)+ev->len);
+        assert(n<2 && ev->mask==expected[n] && ev->len && !strcmp(ev->name,"born")); ++n;
+    }
+    assert(n==2 && !close(observer));
+    puts("PASS native births stage outside the backing root and publish CREATE then OPEN once");
+
+    birth=birth_at(s,e,"dropped",&pin);
+    assert(names_in(s->objects,MDI_BIRTHS)==1 && !close(pin));
+    assert(!md_inode_birth_discard(&birth) && !birth && !names_in(s->objects,MDI_BIRTHS));
+    assert(md_inode_stat(s,e,"dropped",0,&st)==-ENOENT);
+    birth=birth_at(s,e,"lost",&pin); close(pin);
+    md_inode_birth_forget(&birth);
+    struct md_inode_audit report; assert(!md_inode_audit(s,&report) && report.untracked==1);
+
+    /* Each operation observes the directory again. */
+    s->identity=&other;
+    assert(!md_inode_stat(s,-1,"/b/d/e/born",0,&st));
+    s->identity=&user;
+    assert(!change_mode(s,-1,"/b/d",0700));
+    s->identity=&other;
+    assert(md_inode_stat(s,-1,"/b/d/e/born",0,&st)==-EACCES);
+    assert(md_inode_unlink(s,-1,"/b/d/e/born",0)==-EACCES);
+    s->identity=&user;
+    assert(!md_inode_stat(s,-1,"/b/d/e/born",0,&st));
+    s->identity=&other;
+    assert(change_mode(s,e,NULL,0750)==-EPERM);
+    s->identity=&root;
+    owner(s,"/b/d/e",2000,2000,0);
+    s->identity=&other;
+    assert(!change_mode(s,e,NULL,0750) && !md_inode_fstat(s,e,&st) && st.st_uid==2000 && (st.st_mode&07777)==0750);
+    s->identity=&user;
+    assert(md_inode_stat(s,-1,"/b/d/e/born",0,&st)==-EACCES);
+    s->identity=&root;
+    assert(attributes(s,"/b/d/e/born",0).st_uid==1000);
+    close(e);
+    md_inode_store_close(s);
+    puts("PASS operation-local observations: permission and owner changes apply to the next operation");
+
+    assert(!md_inode_store_open_exclusive(path,&s)); s->identity=&root;
+    audit(s);
+    assert(!names_in(s->objects,MDI_BIRTHS));
+    md_inode_store_close(s);
+    puts("PASS exclusive maintenance collects an orphaned staged birth");
+}
 static void promotion(const char *path) {
     struct md_inode_store *s=open_store(path,1);
     struct md_identity root=md_identity_new(0,0); s->identity=&root;
@@ -417,6 +512,7 @@ int main(int argc,char **argv) {
     test_format(store,sizeof(store),"%s/trees",argv[1]); trees(store);
     test_format(store,sizeof(store),"%s/ownership",argv[1]); ownership(store);
     test_format(store,sizeof(store),"%s/descriptors",argv[1]); descriptors(store);
+    test_format(store,sizeof(store),"%s/births",argv[1]); births(store);
     test_format(store,sizeof(store),"%s/promotion",argv[1]); promotion(store);
     test_format(store,sizeof(store),"%s/limits",argv[1]); limits(store);
     return 0;

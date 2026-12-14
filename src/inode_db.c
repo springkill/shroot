@@ -11,6 +11,7 @@
 #include "host_open.h"
 #include <linux/fs.h>
 #include <dirent.h>
+#include <stdatomic.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -70,6 +71,13 @@ int mdi_bind_name(sqlite3_stmt *q, int slot, const char *name) {
 }
 int mdi_bind_id(sqlite3_stmt *q, int slot, const char *id) {
     return mdi_sql_error(sqlite3_bind_text(q, slot, id, -1, SQLITE_TRANSIENT));
+}
+int mdi_births(struct md_inode_store *s) {
+    if (s->births>=0) return s->births;
+    if (mkdirat(s->objects,MDI_BIRTHS,0700) && errno!=EEXIST) return -errno;
+    int fd=openat(s->objects,MDI_BIRTHS,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    if (fd<0) return -errno;
+    return s->births=fd;
 }
 static int acquire_lock(struct md_inode_store *s) {
     if (s->locked) return -EDEADLK;
@@ -142,6 +150,9 @@ static int begin(struct md_inode_store *s,int write,int runtime) {
         ++s->read_depth; return 0;
     }
     if (s->write_transaction) return -EDEADLK;
+    /* Unique across connections, so no other store's node can match. */
+    static _Atomic uint64_t operations;
+    s->operation_serial=atomic_fetch_add_explicit(&operations,1,memory_order_relaxed)+1;
     /* A retained gate already validated this catalogue. Start a fresh operation
      * without repeating admission; promotion still owns its transaction. */
     int retained=mdi_window_retained(s);
@@ -770,7 +781,7 @@ static int store_open(const char *directory, int create, int exclusive, int prep
     s->lifetime = retained ? md_inode_lifetime_retain(retained) : mdi_lifetime_new(root, &opened);
     if (!s->lifetime) { close(root); free(s); return -ENOMEM; }
     if (retained) { close(root); root=retained->root; }
-    s->objects = s->watch_presence = -1;
+    s->objects = s->births = s->watch_presence = -1;
     if (!r && (s->objects = openat(root, "objects", O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) < 0) r = -errno;
     if (!r) r = store_lock(s);
     /* Serialize first-owner admission under the existing store gate. Other
@@ -860,6 +871,7 @@ void md_inode_store_close(struct md_inode_store *s) {
         store_unlock(s,0);
     }
     if (s->objects >= 0) close(s->objects);
+    if (s->births >= 0) close(s->births);
     if (s->watch_presence >= 0) close(s->watch_presence);
     md_inode_lifetime_release(s->lifetime);
     mdi_path_cache_destroy(s);
@@ -950,6 +962,18 @@ int md_inode_audit(struct md_inode_store *s, struct md_inode_audit *audit) {
         struct dirent *entry = readdir(dir);
         if (!entry) { if (errno) r = -errno; break; }
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        if (!strcmp(entry->d_name, MDI_BIRTHS)) {
+            /* The staging directory itself is infrastructure; its entries
+             * are unpublished births. */
+            int births = openat(fd, MDI_BIRTHS, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+            DIR *staged = births < 0 ? NULL : fdopendir(births);
+            if (!staged) { r = -errno; if (births >= 0) close(births); break; }
+            for (struct dirent *e; (errno = 0, e = readdir(staged));)
+                if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) ++audit->untracked;
+            if (errno) r = -errno;
+            closedir(staged);
+            continue;
+        }
         sqlite3_stmt *backing = NULL;
         r = mdi_prepare(s,"SELECT object FROM backings WHERE backing=?1 AND source=?2 "
             "UNION ALL SELECT backing FROM allocation_reserve WHERE backing=?1 LIMIT 1",&backing);

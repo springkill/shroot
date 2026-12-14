@@ -46,7 +46,7 @@ struct instance {
 struct watch_source {
     struct watch_source *next;
     struct md_inode_store *store;
-    int owned, native, presence, database, objects, control, publishing;
+    int owned, native, presence, database, objects, births, control, publishing;
     int sources[MDI_SOURCES];
     int64_t cursor;
     unsigned subscriptions, logical_subscriptions;
@@ -121,14 +121,15 @@ static int valid_mask(unsigned mask) {
         && !((mask&IN_MASK_ADD) && (mask&IN_MASK_CREATE));
 }
 static void logical_source_stop(struct md_inode_watches *w,struct watch_source *source) {
-    int descriptors[MDI_SOURCES+2];
+    int descriptors[MDI_SOURCES+3];
     for (unsigned n=0;n<MDI_SOURCES;++n) {
         descriptors[n]=source->sources[n]; source->sources[n]=-1;
     }
     descriptors[MDI_SOURCES]=source->database; source->database=-1;
     descriptors[MDI_SOURCES+1]=source->control; source->control=-1;
+    descriptors[MDI_SOURCES+2]=source->births; source->births=-1;
     source->objects=-1;
-    for (unsigned n=0;n<MDI_SOURCES+2;++n) retire_native(w,source,descriptors[n]);
+    for (unsigned n=0;n<MDI_SOURCES+3;++n) retire_native(w,source,descriptors[n]);
     if (source->presence>=0) close(source->presence);
     source->presence=-1; source->publishing=0; source->birth_cookie=0;
 }
@@ -156,6 +157,15 @@ static int logical_source_refresh(struct md_inode_watches *w,struct watch_source
         source->objects=watch_path(source->native,s->objects,"",data|IN_CREATE|IN_MOVED_FROM|IN_MOVED_TO);
         source->sources[0]=source->objects;
         if (source->objects<0) error=source->objects;
+    }
+    /* Native births leave their staging directory; a read-only store has none.
+     * The watch names it through the backing root and retains no descriptor. */
+    if (!error && source->births<0 && !mdi_readonly(s)) {
+        int births=mkdirat(s->objects,MDI_BIRTHS,0700) && errno!=EEXIST ? -errno : 0;
+        if (births!=-EROFS) {
+            source->births=births ? births : watch_path(source->native,s->objects,"/" MDI_BIRTHS,IN_MOVED_FROM);
+            if (source->births<0) { error=source->births; source->births=-1; }
+        }
     }
     for (unsigned n=1;!error && n<MDI_SOURCES;++n) if (s->lifetime->sources[n]>=0) {
         if (data) {
@@ -252,7 +262,7 @@ static int source_get(struct md_inode_store *owner, struct md_inode_store *store
         if (md_inode_lifetime_same(p->store->lifetime,store->lifetime)) { *out=p; return 0; }
     struct watch_source *p=calloc(1,sizeof(*p));
     if (!p) return -ENOMEM;
-    p->native=p->presence=p->database=p->objects=p->control=-1;
+    p->native=p->presence=p->database=p->objects=p->births=p->control=-1;
     for (unsigned i=0;i<MDI_SOURCES;++i) p->sources[i]=-1;
     int r=0;
     if (store==owner) p->store=owner;
@@ -381,10 +391,11 @@ static int native_event(struct md_inode_watches *w, struct watch_source *backend
         return 0;
     }
     if (event->wd == backend->database) return 0;
-    if (event->wd==backend->objects && (event->mask&IN_MOVED_FROM)) {
+    if ((event->wd==backend->objects || event->wd==backend->births) && (event->mask&IN_MOVED_FROM)) {
         backend->birth_cookie=event->cookie;
         return 0;
     }
+    if (event->wd==backend->births) return 0;
     int birth=(event->mask&IN_MOVED_TO) && event->cookie && event->cookie==backend->birth_cookie;
     if (event->mask&(IN_MOVED_FROM|IN_MOVED_TO)) backend->birth_cookie=0;
     int r = 0;

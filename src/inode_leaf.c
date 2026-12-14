@@ -48,16 +48,16 @@ static int birth_attributes(struct md_inode_store *s,const struct mdi_node *pare
 }
 /* owner is the inherited owner at the final native name, or NULL for a body
  * which becomes a catalogue object. */
-static int prepare_backing(struct md_inode_store *s,const struct mdi_node *parent,const char *stage,
+static int prepare_backing(struct md_inode_store *s,const struct mdi_node *parent,int directory,const char *stage,
         int flags,const struct mdi_native_owner *owner,uint32_t uid,uint32_t gid,mode_t mode) {
     int fd=mdi_native_selectorless(owner,S_IFREG,uid,gid,mode)
-        ? mdi_native_create_in(s->objects,NULL,stage,flags,owner,uid,gid,mode)
-        : mdi_native_prepare(s->objects,stage,flags,uid,gid,mode,!s->lifetime->temporary);
+        ? mdi_native_create_in(directory,NULL,stage,flags,owner,uid,gid,mode)
+        : mdi_native_prepare(directory,stage,flags,uid,gid,mode,!s->lifetime->temporary);
     if (fd<0) return fd;
     if (parent->acl_mask&MD_ACL_DEFAULT) {
         struct mdi_node node={.native=1,.descriptor=fd+1,.kind=S_IFREG,.mode=mode,.uid=uid,.gid=gid};
         int r=mdi_acl_inherit(s,parent,&node,mode);
-        if (r) { close(fd); unlinkat(s->objects,stage,0); return r; }
+        if (r) { close(fd); unlinkat(directory,stage,0); return r; }
     }
     return fd;
 }
@@ -90,13 +90,14 @@ int mdi_leaf_create(struct md_inode_store *s,const struct mdi_node *parent,const
     if (!r) r=leaf_path(target,parent->backing,name);
     if (r==-ENAMETOOLONG && parent->native) return -EOPNOTSUPP;
     if (!r) r=mdi_random_id(stage);
-    if (r) return r;
-    int fd=prepare_backing(s,parent,stage,flags,&owner,uid,gid,mode);
+    int births=r ? r : mdi_births(s);
+    if (births<0) return births;
+    int fd=prepare_backing(s,parent,births,stage,flags,&owner,uid,gid,mode);
     if (fd<0) return fd;
-    /* Only unpublished native births move out of the backing root. The watch
-     * owner uses this exact kernel move cookie to publish CREATE then OPEN. */
-    r=(int)md_host_rename(s->objects,stage,s->objects,target,RENAME_NOREPLACE);
-    if (r) { close(fd); unlinkat(s->objects,stage,0); }
+    /* Only unpublished native births move out of the staging directory. The
+     * watch owner uses this exact kernel move cookie to publish CREATE then OPEN. */
+    r=(int)md_host_rename(births,stage,s->objects,target,RENAME_NOREPLACE);
+    if (r) { close(fd); unlinkat(births,stage,0); }
     return r ? r : fd;
 }
 /* Native directories and symlinks never enter overlays, physical-permission
@@ -123,10 +124,12 @@ int mdi_leaf_mkdir(struct md_inode_store *s,const struct mdi_node *parent,const 
     if (!parent->native) return -EOPNOTSUPP;
     char stage[33];
     r=mdi_random_id(stage);
-    if (!r) r=mdi_native_prepare_directory(s->objects,stage,uid,gid,mode,!s->lifetime->temporary);
+    int births=r ? r : mdi_births(s);
+    if (births<0) return births;
+    r=mdi_native_prepare_directory(births,stage,uid,gid,mode,!s->lifetime->temporary);
     if (!r) {
-        r=(int)md_host_rename(s->objects,stage,s->objects,target,RENAME_NOREPLACE);
-        if (r) unlinkat(s->objects,stage,AT_REMOVEDIR);
+        r=(int)md_host_rename(births,stage,s->objects,target,RENAME_NOREPLACE);
+        if (r) unlinkat(births,stage,AT_REMOVEDIR);
     }
     return r;
 }
@@ -145,10 +148,14 @@ int mdi_leaf_symlink(struct md_inode_store *s,const struct mdi_node *parent,cons
     return symlinkat(target,s->objects,path) ? -errno : 0;
 }
 
+static int cached(struct md_inode_store *,const char *,int,const struct stat *,struct mdi_node *,struct mdi_node *);
+static void resolved_parent(struct md_inode_store *,const struct mdi_node *,const struct mdi_node *);
 struct md_inode_birth {
     struct md_inode_store *store;
     char parent[33],anchor[33],backing[NAME_MAX+34],stage[33],name[NAME_MAX+1];
     int catalogue,synchronous,native;
+    /* The staged native body's identity, or zero. */
+    dev_t device; ino_t inode;
 };
 static void birth_release(struct md_inode_birth *birth) {
     if (!birth) return;
@@ -174,29 +181,42 @@ int mdi_leaf_prepare_birth(struct md_inode_store *s,const struct mdi_node *paren
     strcpy(birth->parent,parent->id); strcpy(birth->backing,parent->backing); strcpy(birth->name,name);
     strcpy(birth->anchor,parent->native ? parent->anchor : parent->id);
     r=mdi_random_id(birth->stage);
+    /* A catalogue body becomes a flat backing; a native leaf is staged apart. */
+    int directory=r ? r : birth->catalogue ? s->objects : mdi_births(s);
+    if (directory<0) { birth_release(birth); return directory; }
     struct mdi_native_owner owner;
     mdi_leaf_inherited(parent,&owner);
-    if (!r && !birth->catalogue && !(parent->acl_mask&MD_ACL_DEFAULT)) {
-        int pin=mdi_native_pin_create(s->objects,birth->stage,&owner,uid,gid,mode);
-        if (pin>=0) { *out=birth; return pin; }
+    if (!birth->catalogue && !(parent->acl_mask&MD_ACL_DEFAULT)) {
+        int pin=mdi_native_pin_create(directory,birth->stage,&owner,uid,gid,mode);
+        if (pin>=0) {
+            struct stat st;
+            if (!fstat(pin,&st)) { birth->device=st.st_dev; birth->inode=st.st_ino; }
+            *out=birth; return pin;
+        }
         if (pin!=-EOPNOTSUPP) { birth_release(birth); return pin; }
     }
     flags&=~(O_CREAT|O_EXCL|O_TRUNC|O_NOFOLLOW|O_NOCTTY);
-    int fd=r ? r : prepare_backing(s,parent,birth->stage,flags,birth->catalogue ? NULL : &owner,uid,gid,mode);
+    int fd=prepare_backing(s,parent,directory,birth->stage,flags,birth->catalogue ? NULL : &owner,uid,gid,mode);
     if (fd<0) { birth_release(birth); return fd; }
     /* The real caller, not this metadata preparation, owns its data open and
      * descriptor capacity. Maintenance is excluded by the store's lifetime. */
-    int pin=openat(s->objects,birth->stage,O_PATH|O_CLOEXEC|O_NOFOLLOW);
+    int pin=openat(directory,birth->stage,O_PATH|O_CLOEXEC|O_NOFOLLOW);
     r=pin<0 ? -errno : 0;
     if (!r && birth->catalogue) r=mdi_sync(s,fd);
     close(fd);
-    if (r) { if (pin>=0) close(pin); unlinkat(s->objects,birth->stage,0); birth_release(birth); return r; }
+    if (r) { if (pin>=0) close(pin); unlinkat(directory,birth->stage,0); birth_release(birth); return r; }
     *out=birth; return pin;
+}
+static int birth_directory(const struct md_inode_birth *birth) {
+    struct md_inode_store *s=birth->store;
+    return birth->catalogue ? s->objects : s->births>=0 ? s->births : -EBADF;
 }
 int md_inode_birth_discard(struct md_inode_birth **owner) {
     if (!owner || !*owner) return 0;
     struct md_inode_birth *birth=*owner;
-    if (unlinkat(birth->store->objects,birth->stage,0) && errno!=ENOENT) return -errno;
+    int directory=birth_directory(birth);
+    if (directory<0) return directory;
+    if (unlinkat(directory,birth->stage,0) && errno!=ENOENT) return -errno;
     md_inode_birth_forget(owner); return 0;
 }
 void md_inode_birth_forget(struct md_inode_birth **owner) {
@@ -258,8 +278,14 @@ int md_inode_birth_commit(struct md_inode_birth **owner) {
     int committed=0;
     if (!r) r=leaf_path(target,birth->backing,birth->name);
     if (!r) {
-        r=(int)md_host_rename(s->objects,birth->stage,s->objects,target,RENAME_NOREPLACE);
+        int births=birth_directory(birth);
+        r=births<0 ? births : (int)md_host_rename(births,birth->stage,s->objects,target,RENAME_NOREPLACE);
         if (!r) committed=1;
+    }
+    /* The new name's descriptors resolve through the parent this commit proved. */
+    if (committed && birth->native && birth->inode) {
+        struct mdi_node born={.device=birth->device,.inode=birth->inode};
+        resolved_parent(s,&born,&parent);
     }
     /* Consuming the owner records the accepted rename even if retirement fails.
      * The caller must not replay or discard a committed creation. */
@@ -292,7 +318,8 @@ static int leaf(struct md_inode_store *s,const struct mdi_node *parent,
     struct mdi_node node={.native=1,.descriptor=descriptor<0 ? 0 : descriptor+1,
         .kind=type,.device=physical->st_dev,.inode=physical->st_ino,
         .logical_device=physical->st_dev,.logical_inode=physical->st_ino,
-        .links=physical->st_nlink,.attached=!!physical->st_nlink};
+        .links=physical->st_nlink,.attached=!!physical->st_nlink,
+        .observed=s->locked ? s->operation_serial : 0};
     int id=mdi_leaf_id(physical,parent->scope,node.id);
     if (id) return id;
     strcpy(node.parent,parent->id); strcpy(node.scope,parent->scope);
@@ -300,6 +327,7 @@ static int leaf(struct md_inode_store *s,const struct mdi_node *parent,
     strcpy(node.backing,backing);
     struct mdi_native_owner owner;
     mdi_leaf_inherited(parent,&owner);
+    node.inherited_uid=owner.uid; node.inherited_gid=owner.gid;
     struct stat logical=*physical;
     if (type!=S_IFLNK && (physical->st_mode&S_ISVTX)) {
         int r=descriptor>=0 ? mdi_native_project(descriptor,&logical,&node.acl_mask,&owner)
@@ -327,6 +355,17 @@ static int resolve_below(struct md_inode_store *s,const struct mdi_node *anchor,
     int r;
     if (current.kind!=S_IFDIR || current.source || !current.attached || strncmp(current.backing,path,32))
         return -ESTALE;
+    /* A deeper entry first tries the parent remembered by an earlier walk:
+     * its own and its parent's identities replace one observation per level. */
+    struct stat observed;
+    if (strchr(path+33,'/') && (!final || final->st_nlink)) {
+        if (final) observed=*final;
+        else if (fstatat(s->objects,path,&observed,AT_SYMLINK_NOFOLLOW)) return errno==ENOENT ? -ESTALE : -errno;
+        final=&observed;
+        struct mdi_node known;
+        r=cached(s,path,fd,final,out,&known);
+        if (r!=-ENOENT) { if (!r && parent) *parent=known; return r; }
+    }
     for (size_t at=33;;) {
         char *end=strchr(path+at,'/');
         size_t stop=end ? (size_t)(end-path) : length;
@@ -342,7 +381,10 @@ static int resolve_below(struct md_inode_store *s,const struct mdi_node *anchor,
         struct mdi_node next;
         r=leaf(s,&current,path,end ? -1 : fd,&st,&next,NULL);
         if (r) return r;
-        if (!end) { *out=next; if (parent) *parent=current; return 0; }
+        if (!end) {
+            resolved_parent(s,&next,&current);
+            *out=next; if (parent) *parent=current; return 0;
+        }
         path[stop]='/';
         current=next; at=stop+1;
     }
@@ -394,11 +436,14 @@ int mdi_leaf_lookup(struct md_inode_store *s,const struct mdi_node *parent,const
         if (fd<0) return -errno;
         int r=fstat(fd,&st) ? -errno : leaf(s,parent,path,fd,&st,out,attributes);
         if (r) close(fd);
-        else *pin=(struct mdi_path_pin){.fd=fd,.physical=st};
+        else { *pin=(struct mdi_path_pin){.fd=fd,.physical=st}; resolved_parent(s,out,parent); }
         return r;
     }
     if (fstatat(directory,selected,&st,AT_SYMLINK_NOFOLLOW)) return -errno;
-    return leaf(s,parent,path,-1,&st,out,attributes);
+    int r=leaf(s,parent,path,-1,&st,out,attributes);
+    /* A later descriptor for this entry resolves through the same parent. */
+    if (!r) resolved_parent(s,out,parent);
+    return r;
 }
 /* Descriptor resolution otherwise walks every component from the anchor.
  * An entry remembers the parent observed by that walk. It stays exact while
@@ -428,7 +473,8 @@ static void resolved_parent(struct md_inode_store *s,const struct mdi_node *node
     e->epoch=epoch; e->generation=s->native_generation;
     e->device=node->device; e->inode=node->inode; e->parent=*parent;
 }
-static int cached(struct md_inode_store *s,const char *backing,int fd,const struct stat *st,struct mdi_node *out) {
+static int cached(struct md_inode_store *s,const char *backing,int fd,const struct stat *st,
+        struct mdi_node *out,struct mdi_node *parent_out) {
     uint64_t epoch=mdi_cache_epoch(s);
     if (!epoch || !s->native_cache) return -ENOENT;
     __typeof__(s->native_cache->entries[0]) *e=&s->native_cache->entries[slot(st->st_dev,st->st_ino)];
@@ -440,6 +486,7 @@ static int cached(struct md_inode_store *s,const char *backing,int fd,const stru
     struct stat parent;
     if (fstatat(s->objects,e->parent.backing,&parent,AT_SYMLINK_NOFOLLOW)) return errno==ENOENT ? -ENOENT : -errno;
     if (parent.st_dev!=e->parent.device || parent.st_ino!=e->parent.inode || !S_ISDIR(parent.st_mode)) return -ENOENT;
+    if (parent_out) *parent_out=e->parent;
     return leaf(s,&e->parent,backing,fd,st,out,NULL);
 }
 static int fdpath(int fd,char *out,size_t size) {
@@ -515,7 +562,7 @@ selected:
     if (leaf_path(selected,parent,name)) return -EXDEV;
     /* A remembered parent's observation also proves the anchor backing. */
     if (st->st_nlink) {
-        r=cached(s,selected,fd,st,out);
+        r=cached(s,selected,fd,st,out,NULL);
         if (r!=-ENOENT) return r;
     }
     struct stat actual;
@@ -523,10 +570,8 @@ selected:
     if (r) return r;
     if (st->st_nlink) {
         /* The proc path must still name this inode under the store gate. */
-        struct mdi_node parent;
-        r=resolve_below(s,&directory,selected,fd,NULL,out,&parent);
+        r=resolve_below(s,&directory,selected,fd,NULL,out,NULL);
         if (!r && (out->device!=st->st_dev || out->inode!=st->st_ino)) r=-ESTALE;
-        if (!r) resolved_parent(s,out,&parent);
         return r;
     }
     /* An unlinked entry keeps the owner made explicit before its removal; its
@@ -587,6 +632,11 @@ ssize_t mdi_leaf_attribute(struct md_inode_store *s,const struct mdi_node *node,
 int mdi_leaf_owner(struct md_inode_store *s,const struct mdi_node *node,struct mdi_native_owner *out) {
     /* Unlinking made any non-root inherited owner explicit first. */
     if (!node->attached) { *out=(struct mdi_native_owner){0,0}; return 0; }
+    /* This operation's own observation already resolved the parent. */
+    if (node->observed && node->observed==s->operation_serial && s->locked) {
+        *out=(struct mdi_native_owner){node->inherited_uid,node->inherited_gid};
+        return 0;
+    }
     struct mdi_node parent;
     int r=mdi_leaf_parent(s,node,&parent);
     if (!r) mdi_leaf_inherited(&parent,out);

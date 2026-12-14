@@ -21,6 +21,10 @@ struct md_inode_boundary {
 };
 
 #define MDI_ROOT "00000000000000000000000000000000"
+/* Unpublished native births are staged in this small untracked directory, not
+ * among the flat catalogue backings: creating and moving a name in a directory
+ * with every catalogue object costs a large-directory lookup and insertion. */
+#define MDI_BIRTHS "ffffffffffffffffffffffffffffffff"
 #define MDI_SOURCES 256
 /* Durable allocation inventory. Directory and symlink-carrier refills grow
  * further because one objects-directory barrier covers the whole batch and
@@ -76,7 +80,7 @@ struct mdi_directory_pins {
 struct md_inode_store {
     unsigned refs;
     sqlite3 *db;
-    int objects, watch_presence, locked, recording, readonly, reflink_unavailable;
+    int objects, births, watch_presence, locked, recording, readonly, reflink_unavailable;
     int mount_readonly, super_readonly, super_checked, nodev;
     int native_files;
     int tmpfile_parent_collected;
@@ -109,6 +113,8 @@ struct md_inode_store {
     char *objects_path;
     /* Native descriptor resolution, see mdi_leaf_descriptor. */
     struct mdi_native_cache *native_cache;
+    /* Assigned at each outermost store operation. */
+    uint64_t operation_serial;
     uint64_t native_generation;
     struct mdi_path_cache *path_cache;
     int cache_checked;
@@ -139,6 +145,9 @@ static inline int mdi_readonly(const struct md_inode_store *s) {
     return s->readonly || s->mount_readonly || s->super_readonly;
 }
 int mdi_super_refresh(struct md_inode_store *, sqlite3_int64 version);
+/* The staging directory for native births, created on first use. Exclusive
+ * maintenance discards it with any orphaned contents. */
+int mdi_births(struct md_inode_store *);
 static inline const char *mdi_root(const struct md_inode_store *s) {
     return s->root_id ? s->root_id : s->lifetime->scope;
 }
@@ -161,6 +170,11 @@ struct mdi_node {
     /* Native leaves are never cached. A positive descriptor borrows fd+1 only
      * for the enclosing operation, including after unlink or pathname reuse. */
     int native, descriptor;
+    /* For a native node, the store operation whose physical observation built
+     * it under the store gate, or 0, and the owner it inherits from its parent
+     * in that observation. */
+    uint64_t observed;
+    uint32_t inherited_uid, inherited_gid;
 };
 struct mdi_location {
     struct mdi_node node, parent;

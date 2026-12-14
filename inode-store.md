@@ -333,8 +333,14 @@ create, stat, ordinary chmod, rename and unlink need no SQL writes, metadata xat
 or forced synchronization. Other ownership/modes use the same native-name
 representation with sparse metadata. Creation prepares a private backing, installs its selector and complete
 metadata, syncs it once, then atomically publishes the name with
-`RENAME_NOREPLACE`. Interrupted preparation leaves only an untracked backing for
-existing maintenance to collect, never a visible file with incomplete permissions.
+`RENAME_NOREPLACE`. Native births are prepared in the backing root's small,
+untracked `ffffffffffffffffffffffffffffffff` directory, not among the flat
+catalogue backings, so their creation and publication do not modify, and do not
+lock, a directory with one entry per catalogued object. Catalogue
+births stay in the backing root. Interrupted preparation leaves only an untracked
+entry for existing maintenance to collect, never a visible file with incomplete
+permissions. Audit reports staged entries as untracked; exclusive maintenance
+discards them.
 These creates also need no SQL writes. Parents with default ACLs or physical
 permissions still use the catalogue allocator.
 
@@ -362,11 +368,15 @@ former parent while that directory exists, otherwise it reports root.
 
 Lookup walks components from the anchor with `fstatat`; `..` of a native
 directory is its physical parent, and open descriptors resolve their current path
-through `/proc`. A connection remembers the parent each descriptor walk observed,
-keyed by device/inode. The entry is used only while the descriptor's path and
-the parent's identity are unchanged, so later operations on the same directory
-cost one parent `fstatat` instead of a walk; the entry's own attributes and
-record are always read anew. Its inherited owner stays exact because changing a
+through `/proc`. A connection remembers the parent each descriptor walk, path
+walk, lookup or native birth observed, keyed by device/inode. The entry is used
+only while the entry's backing path and the parent's identity are unchanged, so
+later operations on the same directory cost one parent `fstatat` instead of a
+walk; the entry's own attributes and record are always read anew. A path walk
+below the anchor's children first tries its final component this way. Within one
+store operation, a node keeps the attributes and inherited owner observed by its
+walk; permission checks and owner projection reuse them instead of reading the
+parent again. No observation crosses an operation boundary. Its inherited owner stays exact because changing a
 directory's owner first pins its children. That pin retires remembered entries
 locally and increments the `native-owner-epoch` property, whose catalogue write
 retires them in other connections. Native renames, exchanges and replacements are single kernel
@@ -467,7 +477,8 @@ FDs resolve through their actual proc alias, including deletion; after promotion
 they resolve through the catalogue's device/inode association. Landlock file rules
 pin the original FD so host inode-number reuse cannot reassign a grant.
 
-For staged births, the watch owner pairs the move out of the backing root with
+For staged births, the watch owner pairs the move out of the backing root or
+its births directory with
 the exact kernel cookie at the guest parent and emits CREATE then OPEN, not a
 guest rename. Subsequent data/close events follow the retained inode. Ordinary
 native renames keep their original paired move events. No per-file SQL journal
