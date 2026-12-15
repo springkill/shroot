@@ -66,6 +66,8 @@ static inline int md_entry_control_request(unsigned kind) {
 /* The open effect chooses its FD. Resolve only a completed, non-birth effect;
  * explicit descriptors are encoded as fd+1, never this sentinel. */
 enum md_entry_wait { MD_ENTRY_WAIT_REPLY, MD_ENTRY_WAIT_OPEN, MD_ENTRY_WAIT_COMMIT, MD_ENTRY_WAITS };
+enum { MD_ENTRY_FD_GROUPS=16 };
+struct md_entry_fd_group { unsigned base; uint64_t bits; };
 static inline enum md_entry_wait md_entry_wait_kind(int number,int native_sent) {
     return native_sent ? MD_ENTRY_WAIT_COMMIT : md_entry_open(number) ? MD_ENTRY_WAIT_OPEN : MD_ENTRY_WAIT_REPLY;
 }
@@ -82,9 +84,6 @@ struct md_entry_channel {
     _Alignas(64) atomic_uint copying, caller;
     int32_t owner, control_target;
     struct md_spin_policy feedback[MD_ENTRY_WAITS];
-    /* Caller-owned destination hints, never authority to execute an effect. */
-    unsigned worker_fd_base;
-    uint64_t worker_fds;
     uint64_t sequence;
     _Alignas(64) struct md_entry_request {
         uint64_t args[6];
@@ -137,6 +136,9 @@ struct md_entry_channel {
     struct md_interception_route_view routes;
     unsigned route_statistics;
     atomic_uint_fast64_t local_native;
+    /* Caller-owned close/dup routing only. Keep disjoint number ranges
+     * independent and leave the hot request and receipt lines together. */
+    struct md_entry_fd_group worker_fds[MD_ENTRY_FD_GROUPS];
 };
 static inline int md_entry_view_descriptor(const struct md_entry_channel *c) {
     unsigned lease=atomic_load_explicit(&c->descriptor.descriptor,memory_order_acquire);
@@ -147,18 +149,20 @@ static inline int md_entry_view_descriptor(const struct md_entry_channel *c) {
     return (int)c->native.result;
 }
 static inline int md_entry_worker_fd(const struct md_entry_channel *c,unsigned fd) {
-    unsigned offset=fd-c->worker_fd_base;
-    return offset<64 && ((c->worker_fds>>offset)&1);
+    const struct md_entry_fd_group *group=&c->worker_fds[(fd/64)%MD_ENTRY_FD_GROUPS];
+    unsigned offset=fd-group->base;
+    return offset<64 && ((group->bits>>offset)&1);
 }
 static inline void md_entry_set_worker_fd(struct md_entry_channel *c,unsigned fd,int present) {
+    struct md_entry_fd_group *group=&c->worker_fds[(fd/64)%MD_ENTRY_FD_GROUPS];
     unsigned base=fd&~63u;
-    if (base!=c->worker_fd_base) {
+    if (base!=group->base) {
         if (!present) return;
-        c->worker_fd_base=base;
-        c->worker_fds=0;
+        group->base=base;
+        group->bits=0;
     }
     uint64_t bit=UINT64_C(1)<<(fd-base);
-    if (present) c->worker_fds|=bit;
-    else c->worker_fds&=~bit;
+    if (present) group->bits|=bit;
+    else group->bits&=~bit;
 }
 #endif
