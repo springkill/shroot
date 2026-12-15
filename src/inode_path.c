@@ -318,23 +318,17 @@ int mdi_dentry_capture(struct md_inode_store *s,const struct mdi_location *loc,u
 }
 int mdi_dentry_move(struct md_inode_store *s,uint64_t id,const char *parent,const char *name) {
     if (!id) return 0;
-    /* Rename retains the old entry identity, not the newly allocated readdir
-     * cookie. Unlink retains a tombstone until its inode's normal collection. */
+    /* The names trigger just created a row for the new unique cookie.
+     * Assigning it to the retained entry replaces only that provisional row.
+     * Other open aliases and tombstones with NULL cookies remain untouched. */
     sqlite3_stmt *q=NULL;
-    int r=mdi_prepare(s,"DELETE FROM dentry_paths WHERE cookie=(SELECT cookie FROM names "
-        "WHERE parent=?1 AND name=?2)",&q);
-    if (!r) r=mdi_bind_id(q,1,parent);
-    if (!r) r=mdi_bind_name(q,2,name);
-    if (!r) r=mdi_sql_error(mdi_step(s,q));
-    sqlite3_finalize(q); q=NULL;
-    if (!r) r=mdi_prepare(s,"UPDATE dentry_paths SET parent=?1,name=?2,"
-        "cookie=(SELECT cookie FROM names WHERE parent=?1 AND name=?2) WHERE id=?3",&q);
+    int r=mdi_query_acquire(s,MDI_DENTRY_MOVE,&q);
     if (!r) r=mdi_bind_id(q,1,parent);
     if (!r) r=mdi_bind_name(q,2,name);
     if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,3,(sqlite3_int64)id));
     if (!r) r=mdi_sql_error(mdi_step(s,q));
     if (!r && sqlite3_changes(s->db)!=1) r=-ESTALE;
-    sqlite3_finalize(q); return r;
+    return mdi_query_release(q,r);
 }
 int md_inode_dentry_path(struct md_inode_store *s,int fd,uint64_t id,int native_birth,char *out,size_t size) {
     if (!out) return -EFAULT;

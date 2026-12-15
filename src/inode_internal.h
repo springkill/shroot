@@ -51,8 +51,10 @@ enum mdi_query { MDI_NODE, MDI_FD, MDI_LOOKUP, MDI_DIRECTORY_NAME, MDI_READDIR,
     MDI_OVERLAY_LINK, MDI_OVERLAY_NATIVE_NAME, MDI_DATA_VERSION, MDI_ADD_NAME, MDI_DELETE_NAME, MDI_REPARENT,
     MDI_EMPTY, MDI_CREATE_OBJECT, MDI_METADATA, MDI_RESERVE_FIRST, MDI_RESERVE_ADD, MDI_RESERVE_TAKE,
     MDI_LINK_TARGET, MDI_LINK_TARGET_ADD,
-    MDI_DENTRY_CAPTURE, MDI_DENTRY_PATH, MDI_DENTRY_BIRTH,
-    MDI_SUPER_READONLY, MDI_OVERLAY_READONLY, MDI_QUERY_COUNT };
+    MDI_DENTRY_CAPTURE, MDI_DENTRY_PATH, MDI_DENTRY_BIRTH, MDI_DENTRY_MOVE,
+    MDI_SUPER_READONLY, MDI_OVERLAY_READONLY,
+    MDI_PUBLICATION_ADD, MDI_PUBLICATION_CLEAR, MDI_PUBLICATION_PARENTS,
+    MDI_PUBLICATION_ALIAS, MDI_PUBLICATION_LINKS, MDI_QUERY_COUNT };
 struct mdi_read_cache;
 struct mdi_path_cache;
 struct mdi_stat_location {
@@ -336,7 +338,7 @@ int mdi_allocate_root(struct md_inode_store *, struct mdi_node *);
 int mdi_commit(struct md_inode_store *, int);
 /* Publication ownership follows the SQL commit, even if event/sync retirement fails. */
 int mdi_commit_owned(struct md_inode_store *,int,int *committed);
-int mdi_register_object(struct md_inode_store *,const char *,mode_t,int,uint32_t,uint32_t,
+int mdi_register_object(struct md_inode_store *,const char *,const char *,mode_t,int,uint32_t,uint32_t,
         const struct stat *,const char *,struct mdi_node *);
 int mdi_random_id(char [33]);
 /* Called within the namespace write transaction, before exposing any writable
@@ -365,5 +367,6 @@ int mdi_event(struct md_inode_store *, const char *parent, const struct mdi_node
         const char *name, unsigned mask, unsigned *cookie);
 int mdi_removed_event(struct md_inode_store *, const struct mdi_location *, int parent_event);
 int mdi_watch_marker(struct md_inode_store *,const char *);
+int mdi_watch_active(struct md_inode_store *);
 int mdi_events_committed(struct md_inode_store *);
 #endif

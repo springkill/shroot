@@ -26,8 +26,7 @@ int mdi_overlay_native_name(struct md_inode_store *s,const struct mdi_node *pare
 int mdi_overlay_publish_leaf(struct md_inode_store *s,const struct mdi_node *parent,
         const struct mdi_node *node,const char *name) {
     sqlite3_stmt *q=NULL;
-    int r=mdi_prepare(s,"SELECT object,scope FROM objects WHERE backing=?1 AND source=0 "
-        "AND kind=16384 AND object!=?2",&q);
+    int r=mdi_query_acquire(s,MDI_PUBLICATION_PARENTS,&q);
     if (!r) r=mdi_bind_id(q,1,parent->backing);
     if (!r) r=mdi_bind_id(q,2,parent->id);
     while (!r) {
@@ -39,13 +38,12 @@ int mdi_overlay_publish_leaf(struct md_inode_store *s,const struct mdi_node *par
         char alias[33]; struct stat st={.st_dev=node->logical_device,.st_ino=node->logical_inode};
         r=mdi_leaf_id(&st,scope,alias);
         sqlite3_stmt *insert=NULL;
-        if (!r) r=mdi_prepare(s,"INSERT INTO objects(object,kind,device,inode,backing,logical_inode,logical_device,mode,uid,gid,scope) "
-            "SELECT ?1,kind,device,inode,backing,logical_inode,logical_device,mode,uid,gid,?2 FROM objects WHERE object=?3",&insert);
+        if (!r) r=mdi_query_acquire(s,MDI_PUBLICATION_ALIAS,&insert);
         if (!r) r=mdi_bind_id(insert,1,alias);
         if (!r) r=mdi_bind_id(insert,2,scope);
         if (!r) r=mdi_bind_id(insert,3,node->id);
         if (!r) r=mdi_sql_error(mdi_step(s,insert));
-        sqlite3_finalize(insert);
+        r=mdi_query_release(insert,r);
         struct mdi_node target;
         if (!r) r=mdi_node(s,alias,&target);
         int fd=r ? -1 : mdi_backing_open(s,node,O_PATH);
@@ -53,14 +51,10 @@ int mdi_overlay_publish_leaf(struct md_inode_store *s,const struct mdi_node *par
         if (fd>=0) close(fd);
         if (!r) r=mdi_add_name(s,id,name,alias);
     }
-    sqlite3_finalize(q); q=NULL;
-    if (!r) r=mdi_prepare(s,"INSERT INTO overlay_links(object,upper,lower) "
-        "SELECT v.object,u.object,0 FROM overlay_links l "
-        "JOIN names v ON v.parent=l.object JOIN names u ON u.parent=l.upper AND u.name=v.name "
-        "JOIN objects o ON o.object=v.object WHERE o.backing=?1 AND v.name=?2 "
-        "ON CONFLICT(object) DO UPDATE SET upper=excluded.upper",&q);
+    r=mdi_query_release(q,r); q=NULL;
+    if (!r) r=mdi_query_acquire(s,MDI_PUBLICATION_LINKS,&q);
     if (!r) r=mdi_bind_id(q,1,node->backing);
     if (!r) r=mdi_bind_name(q,2,name);
     if (!r) r=mdi_sql_error(mdi_step(s,q));
-    sqlite3_finalize(q); return r;
+    return mdi_query_release(q,r);
 }

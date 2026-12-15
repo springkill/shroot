@@ -114,7 +114,13 @@ static int publish(struct md_inode_store *s,const struct intent *p) {
     int r=a<0 ? a : b<0 ? b : (a && b) || (!a && !b) ? -ESTALE
         : !matches(a ? &source : &target,p) ? -ESTALE : 0;
     mode_t kind=r ? 0 : (a ? source.st_mode : target.st_mode)&S_IFMT;
-    if (!r) r=watch_boundary(s,1);
+    /* Registration takes this same gate. Writers already sampled presence;
+     * promotion from a read scope needs its own check. Cold recovery runs
+     * before watch.lock is open, so preserve both markers there. */
+    int markers=r ? 0 : s->watch_presence<0 ? 1 :
+        s->write_transaction ? s->recording : mdi_watch_active(s);
+    if (markers<0) r=markers;
+    if (!r && markers) r=watch_boundary(s,1);
     if (!r && a) r=(int)md_host_rename(directory,p->name,s->objects,p->object,RENAME_NOREPLACE);
     /* Promotion changes representation, not the visible parent contents. */
     if (!r && a && futimens(directory,times)) r=-errno;
@@ -124,32 +130,27 @@ static int publish(struct md_inode_store *s,const struct intent *p) {
     if (r) return r;
     observed(s,MD_PUBLICATION_MOVED);
     r=mdi_sql(s,"BEGIN IMMEDIATE");
-    sqlite3_stmt *q=NULL;
-    if (!r) r=mdi_prepare(s,"INSERT INTO objects(object,kind,parent,device,inode,backing,logical_inode,logical_device,mode,uid,gid,scope) "
-        "VALUES(?1,?10,CASE WHEN ?10=16384 THEN ?2 END,?4,?5,?1,?5,?4,?8,?6,?7,?9)",&q);
-    if (!r) r=bind_intent(q,p);
-    if (!r) r=mdi_bind_id(q,9,parent.scope);
-    if (!r) r=mdi_sql_error(sqlite3_bind_int(q,10,(int)kind));
-    if (!r) r=mdi_sql_error(mdi_step(s,q));
-    sqlite3_finalize(q);
+    /* Recovery may run from a connection to another view. The saved parent
+     * determines the publishing scope, independently of the opener. */
+    struct mdi_node node;
+    if (!r) r=mdi_register_object(s,parent.scope,p->object,kind,p->mode,p->uid,p->gid,
+            a ? &source : &target,p->parent,&node);
     if (!r) {
-        struct mdi_node node;
-        r=mdi_node(s,p->object,&node);
-        int fd=r ? -1 : mdi_backing_open(s,&node,O_PATH);
-        if (!r) r=fd<0 ? fd : mdi_leaf_import_attributes(s,&node,fd);
+        int fd=mdi_backing_open(s,&node,O_PATH);
+        r=fd<0 ? fd : mdi_leaf_import_attributes(s,&node,fd);
         if (fd>=0) close(fd);
     }
     if (!r) r=mdi_add_name(s,p->parent,p->name,p->object);
-    if (!r) {
-        struct mdi_node node;
-        r=mdi_node(s,p->object,&node);
-        if (!r) r=mdi_overlay_publish_leaf(s,&parent,&node,p->name);
-    }
-    if (!r) r=mdi_sql(s,"DELETE FROM native_publication WHERE slot=1");
+    if (!r) r=mdi_node(s,p->object,&node);
+    if (!r) r=mdi_overlay_publish_leaf(s,&parent,&node,p->name);
+    sqlite3_stmt *q=NULL;
+    if (!r) r=mdi_query_acquire(s,MDI_PUBLICATION_CLEAR,&q);
+    if (!r) r=mdi_sql_error(mdi_step(s,q));
+    r=mdi_query_release(q,r);
     if (!r) observed(s,MD_PUBLICATION_STAGED);
     r=commit(s,r);
     if (!r) observed(s,MD_PUBLICATION_CATALOGUED);
-    if (!r) r=watch_boundary(s,0);
+    if (!r && markers) r=watch_boundary(s,0);
     return r;
 }
 int mdi_publication_pending(const struct md_inode_store *s) {
@@ -255,10 +256,10 @@ int mdi_publication_promote(struct md_inode_store *s,const struct mdi_node *pare
     if (!r) atomic_store_explicit(s->publication->pending,1,memory_order_release);
     if (!r) r=mdi_sql(s,"BEGIN IMMEDIATE");
     sqlite3_stmt *q=NULL;
-    if (!r) r=mdi_prepare(s,"INSERT INTO native_publication VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8)",&q);
+    if (!r) r=mdi_query_acquire(s,MDI_PUBLICATION_ADD,&q);
     if (!r) r=bind_intent(q,&p);
     if (!r) r=mdi_sql_error(mdi_step(s,q));
-    sqlite3_finalize(q);
+    r=mdi_query_release(q,r);
     r=commit(s,r);
     if (!r) observed(s,MD_PUBLICATION_INTENT);
     if (!r) r=publish(s,&p);

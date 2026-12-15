@@ -44,8 +44,11 @@ static int authorize(void *ctx,int action,const char *a,const char *b,const char
     return deny_catalogue && action==SQLITE_INSERT && a && !strcmp(a,"objects") ? SQLITE_DENY : SQLITE_OK;
 }
 static int trace(unsigned kind,void *ctx,void *statement,void *detail) {
-    (void)ctx; (void)detail;
-    if (kind==SQLITE_TRACE_STMT && strstr(sqlite3_sql(statement),"native_publication")) ++journal_queries;
+    (void)detail;
+    if (kind!=SQLITE_TRACE_STMT) return 0;
+    const char *sql=sqlite3_sql(statement);
+    if (strstr(sql,"native_publication")) ++journal_queries;
+    if (ctx && !strcmp(sql,"BEGIN IMMEDIATE")) ++*(unsigned *)ctx;
     return 0;
 }
 static int setup(const char *path,struct md_inode_store **s,int *directory) {
@@ -159,6 +162,108 @@ static void check(struct md_inode_store *s,int original) {
     assert(!mdi_publication_pending(s));
     struct md_inode_audit audit; assert(!md_inode_audit(s,&audit) && !audit.untracked);
 }
+/* Watch the physical control stream independently of guest subscriptions. */
+static void expect_markers(int fd,int pairs) {
+    union { struct inotify_event event; char data[4096]; } buf;
+    int count=0;
+    for (;;) {
+        ssize_t n=read(fd,buf.data,sizeof(buf.data));
+        if (n<0) { assert(errno==EAGAIN); break; }
+        assert(n>0);
+        for (ssize_t pos=0;pos<n;) {
+            struct inotify_event *e=(void *)(buf.data+pos);
+            assert(!(e->mask&IN_Q_OVERFLOW));
+            if (e->len && !strncmp(e->name,"publication-v1.",15)) {
+                assert(!strcmp(e->name,count%2 ? "publication-v1.end" : "publication-v1.begin"));
+                ++count;
+            }
+            pos+=sizeof(*e)+e->len;
+        }
+    }
+    assert(count==2*pairs);
+}
+static void publication_observers(const char *path) {
+    struct md_inode_store *s,*peer;
+    int directory,fd=setup(path,&s,&directory);
+    assert(!md_inode_store_open(path,0,&peer));
+    int monitor=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
+    assert(monitor>=0 && inotify_add_watch(monitor,path,IN_CREATE)>=0);
+    assert(!promote(s,directory,fd));
+    expect_markers(monitor,0);
+    int watch=md_inode_watch_create(peer,IN_NONBLOCK); assert(watch>=0);
+    int wd=md_inode_watch_add(peer,watch,directory,IN_MOVED_FROM|IN_MOVED_TO|IN_CREATE);
+    assert(wd>0);
+    int file=openat(directory,"next",O_CREAT|O_EXCL|O_RDWR,0600); assert(file>=0);
+    close(file);
+    assert(!md_inode_link(s,directory,"next",directory,"alias",0));
+    expect_markers(monitor,1);
+    union { struct inotify_event event; char data[4096]; } buf;
+    ssize_t n=md_inode_watch_read(peer,watch,buf.data,sizeof(buf.data),NULL,NULL);
+    assert(n>0);
+    unsigned created=0;
+    for (ssize_t pos=0;pos<n;) {
+        struct inotify_event *e=(void *)(buf.data+pos);
+        assert(e->wd==wd && e->mask==IN_CREATE && e->len);
+        assert(!strcmp(e->name,created ? "alias" : "next"));
+        ++created;
+        pos+=sizeof(*e)+e->len;
+    }
+    assert(created==2 && !md_inode_watch_remove(peer,watch,wd));
+    file=openat(directory,"last",O_CREAT|O_EXCL|O_RDWR,0600); assert(file>=0);
+    close(file);
+    assert(!md_inode_link(s,directory,"last",directory,"other",0));
+    expect_markers(monitor,0);
+    close(watch); close(monitor); close(fd); close(directory);
+    md_inode_store_close(peer); md_inode_store_close(s);
+    puts("PASS publication markers follow live peer interest, hide internal moves and stop after removal");
+}
+static void repeated_publication(const char *path) {
+    struct md_inode_store *s;
+    int directory,fd=setup(path,&s,&directory);
+    struct md_inode_statistics stats={0};
+    md_inode_measure(s,&stats);
+    unsigned begins=0;
+    assert(sqlite3_trace_v2(s->db,SQLITE_TRACE_STMT,trace,&begins)==SQLITE_OK);
+    for (unsigned i=0;i<8;++i) {
+        char source[32],alias[32];
+        snprintf(source,sizeof(source),"source%u",i);
+        snprintf(alias,sizeof(alias),"alias%u",i);
+        int data=openat(directory,source,O_CREAT|O_EXCL|O_RDWR,0600);
+        assert(data>=0 && write(data,&i,sizeof(i))==sizeof(i));
+        struct stat st,other;
+        assert(!fstat(data,&st));
+        uint64_t writes=stats.write_admissions;
+        begins=0;
+        s->mount_readonly=1;
+        assert(md_inode_link(s,directory,source,directory,alias,0)==-EROFS);
+        s->mount_readonly=0;
+        assert(md_inode_link(s,directory,source,directory,source,0)==-EEXIST);
+        assert(stats.write_admissions==writes && !begins);
+        assert(!fstatat(directory,source,&other,AT_SYMLINK_NOFOLLOW) && other.st_ino==st.st_ino);
+        uint64_t before=stats.prepare.calls;
+        assert(!md_inode_link(s,directory,source,directory,alias,0));
+        /* Intent, publication, then the namespace change, without an eager writer. */
+        assert(stats.write_admissions==writes+1 && begins==3);
+        if (i) assert(stats.prepare.calls==before);
+        assert(!md_inode_stat(s,directory,alias,0,&other));
+        assert(other.st_ino==st.st_ino && other.st_dev==st.st_dev && other.st_nlink==2);
+        struct md_open_completion entry;
+        int pin=md_inode_prepare_open(s,directory,alias,O_PATH|O_NOFOLLOW,0,0,&entry);
+        assert(pin>=0 && entry.dentry);
+        char moved[32],expected[64],actual[PATH_MAX];
+        snprintf(moved,sizeof(moved),"moved%u",i);
+        before=stats.prepare.calls;
+        assert(!md_inode_rename(s,directory,alias,directory,moved,0));
+        if (i) assert(stats.prepare.calls==before);
+        snprintf(expected,sizeof(expected),"/work/%s",moved);
+        assert(!md_inode_dentry_path(s,pin,entry.dentry,0,actual,sizeof(actual)));
+        assert(!strcmp(actual,expected));
+        close(pin);
+        close(data);
+    }
+    close(fd); close(directory); md_inode_store_close(s);
+    puts("PASS repeated native publication reuses statements with fresh identities and names");
+}
 static void success(const char *path) {
     struct md_inode_store *s;
     int directory,fd=setup(path,&s,&directory);
@@ -192,9 +297,17 @@ static void success(const char *path) {
     munmap(memory,4096); close(pin); close(alias); close(fd); close(directory); close(watch); md_inode_store_close(s);
     puts("PASS in-place promotion retains physical inode, mmap, flock and hardlink/unlinked descriptors; no namespace event for representation change");
 }
-static void killed(const char *path,int point,int cold) {
+static void killed(const char *path,int point,int cold,int observed) {
     struct md_inode_store *s;
     int directory,fd=setup(path,&s,&directory);
+    struct md_inode_store *peer=NULL;
+    int watch=-1,wd=-1;
+    if (observed) {
+        assert(!md_inode_store_open(path,0,&peer));
+        watch=md_inode_watch_create(peer,IN_NONBLOCK); assert(watch>=0);
+        wd=md_inode_watch_add(peer,watch,directory,IN_MOVED_FROM|IN_MOVED_TO);
+        assert(wd>0);
+    }
     struct stat unused; assert(!md_inode_stat(s,-1,"work/file",0,&unused));
     assert(!mdi_begin(s,0));
     struct mdi_node parent,node;
@@ -210,8 +323,31 @@ static void killed(const char *path,int point,int cold) {
     int status; assert(waitpid(pid,&status,0)==pid && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
     if (cold) { md_inode_store_close(s); assert(!md_inode_store_open(path,0,&s)); }
     check(s,fd);
+    if (peer) {
+        /* Recovery must hide the physical move and end suppression before
+         * the first real rename, even after a kill just past COMMIT. */
+        assert(!md_inode_watch_bytes(peer,watch));
+        int next=openat(directory,"next",O_CREAT|O_EXCL|O_RDWR,0600);
+        assert(next>=0); close(next);
+        assert(!renameat(directory,"next",directory,"moved"));
+        union { struct inotify_event event; char data[4096]; } buf;
+        ssize_t n=md_inode_watch_read(peer,watch,buf.data,sizeof(buf.data),NULL,NULL);
+        assert(n>0);
+        unsigned count=0,cookie=0;
+        for (ssize_t pos=0;pos<n;) {
+            struct inotify_event *e=(void *)(buf.data+pos);
+            assert(e->wd==wd && e->mask==(count ? IN_MOVED_TO : IN_MOVED_FROM));
+            assert(e->len && !strcmp(e->name,count ? "moved" : "next"));
+            assert(e->cookie && (!count || e->cookie==cookie));
+            cookie=e->cookie; ++count;
+            pos+=sizeof(*e)+e->len;
+        }
+        assert(count==2);
+        close(watch); md_inode_store_close(peer);
+    }
     close(fd); close(directory); md_inode_store_close(s);
-    printf("PASS SIGKILL at %d, %s owner recovers identity and invalidates negative lookup\n",point,cold ? "cold" : "already-open");
+    printf("PASS SIGKILL at %d, %s owner recovers identity and invalidates negative lookup%s\n",
+        point,cold ? "cold" : "already-open",observed ? " with live peer watch" : "");
 }
 static void errors(const char *path,int kind) {
     struct md_inode_store *s;
@@ -423,10 +559,13 @@ int main(int argc,char **argv) {
     snprintf(path,sizeof(path),"%s/pinned",argv[1]); pinned_lookup(path,0);
     snprintf(path,sizeof(path),"%s/filtered-pinned",argv[1]); filtered_lookup(path);
     snprintf(path,sizeof(path),"%s/success",argv[1]); success(path);
+    snprintf(path,sizeof(path),"%s/observers",argv[1]); publication_observers(path);
+    snprintf(path,sizeof(path),"%s/repeated",argv[1]); repeated_publication(path);
     snprintf(path,sizeof(path),"%s/overlay-sync",argv[1]); overlay_sync_batch(path);
     const int points[]={MD_PUBLICATION_INTENT,MD_PUBLICATION_MOVED,MD_PUBLICATION_STAGED,MD_PUBLICATION_CATALOGUED};
     for (unsigned i=0;i<sizeof(points)/sizeof(*points);++i) for (int cold=0;cold<2;++cold) {
-        snprintf(path,sizeof(path),"%s/kill-%u-%d",argv[1],i,cold); killed(path,points[i],cold);
+        snprintf(path,sizeof(path),"%s/kill-%u-%d",argv[1],i,cold); killed(path,points[i],cold,0);
+        snprintf(path,sizeof(path),"%s/watched-%u-%d",argv[1],i,cold); killed(path,points[i],cold,1);
     }
     for (unsigned i=0;i<sizeof(points)/sizeof(*points);++i) for (int upper=0;upper<2;++upper) for (int cold=0;cold<2;++cold) {
         snprintf(path,sizeof(path),"%s/overlay-%u-%d-%d",argv[1],i,upper,cold); overlay_killed(path,points[i],upper,cold);

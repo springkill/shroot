@@ -68,11 +68,15 @@ copying does not appear as application modification. Native attached directories
 use the existing foreign-object watch path. Lower-backed data events are not
 isolated from other instances sharing those same kernel inodes.
 
-Native-to-catalogue promotion brackets its internal namespace moves with control
-markers under the same store gate. Readers suppress those moves, not application
-data IO through retained FDs. Registration of an attached file watch promotes
-that file first, retaining a stable catalogue identity across later hardlinks;
-ordinary directory watches do not promote their children. Queue overflow clears
+Native-to-catalogue promotion checks the shared presence lock under the store
+gate that serializes registration. With no logical subscribers the move needs
+no control files. With subscribers, control markers bracket the internal move
+so readers can suppress it while retaining application data IO through open
+FDs. Recovery emits markers when the presence lock is unavailable at startup
+and finishes any pending marker pair after a committed move.
+Registration of an attached file watch promotes that file first, retaining a
+stable catalogue identity across later hardlinks. Ordinary directory watches
+do not promote their children. Queue overflow clears
 partial promotion state and reports IN_Q_OVERFLOW instead of guessing.
 
 ## Descriptors And Delivery
