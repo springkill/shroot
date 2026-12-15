@@ -1017,6 +1017,8 @@ static void hybrid(const char *path) {
         .value=&acl,.value_size=sizeof(acl),.capacity=sizeof(acl)};
     struct md_fs_result result={0}; md_inode_acl(s,&q,&result,NULL); assert(!result.error);
     assert(!mdi_begin(s,1)); struct mdi_node node; assert(!mdi_fd(s,regular,&node));
+    const uint32_t capability[5]={0x02000001,1,0,0,0};
+    assert(!mdi_file_capability(s,&node,capability,sizeof(capability)));
     assert(!mdi_xattr_virtual_set(s,&node,"user.overlay.whiteout","y",1)); assert(!mdi_finish(s,0));
     assert(!md_inode_link(s,dir,"regular",dir,"alias",0));
     assert(!native_node(s,regular)); assert(!md_inode_object_id(s,regular,later) && !strcmp(id,later));
@@ -1024,7 +1026,11 @@ static void hybrid(const char *path) {
     assert(!mdi_begin(s,0)); assert(!mdi_fd(s,regular,&node)); assert(node.acl_mask==MD_ACL_ACCESS);
     char value; assert(mdi_xattr_get(s,&node,"user.overlay.whiteout",&value,1)==1 && value=='y');
     assert(!mdi_finish(s,0));
-    puts("PASS promotion preserves native identity, ACL and overlay attributes across virtual hardlinks");
+    uint32_t actual_cap[5];
+    q=(struct md_fs_request){.operation=MD_FS_GETCAP,.directory={regular,-1}};
+    assert(md_inode_capability(s,&q,actual_cap,sizeof(actual_cap))==(int)sizeof(capability));
+    assert(!memcmp(actual_cap,capability,sizeof(capability)));
+    puts("PASS promotion preserves native identity, ACL, file capability and overlay attributes across virtual hardlinks");
     pinned_rule(s,dir);
     delayed_readiness(s,dir);
     creation_events(s,dir);

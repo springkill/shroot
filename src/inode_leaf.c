@@ -67,13 +67,37 @@ static int leaf_path(char out[NAME_MAX+34],const char *parent,const char *name) 
     memcpy(out,parent,prefix); out[prefix]='/'; memcpy(out+prefix+1,name,length+1);
     return 0;
 }
+/* Callers validate the bounded backing even for an anchored operation.
+ * A matching directory pin only shortens the kernel lookup, and never
+ * survives the request that supplied it. */
+static int leaf_directory(struct md_inode_store *s,const struct mdi_node *parent,
+        const char *name,const char *backing,const char **path) {
+    int fd=mdi_directory_pin(s,parent);
+    *path=fd<0 ? backing : name;
+    return fd<0 ? s->objects : fd;
+}
+/* Native regular-file helpers build and validate their own path. Preserve
+ * their error ordering when the original full name would exceed the limit. */
+static int regular_directory(struct md_inode_store *s,const struct mdi_node *parent,
+        const char *name,const char **prefix) {
+    int fd=mdi_directory_pin(s,parent);
+    if (fd>=0 && strlen(parent->backing)+strlen(name)+1<NAME_MAX+34) {
+        *prefix=NULL;
+        return fd;
+    }
+    *prefix=parent->backing;
+    return s->objects;
+}
 int mdi_leaf_mknod(struct md_inode_store *s,const struct mdi_node *parent,const char *name,mode_t mode) {
     if (parent->mode<0 || (parent->acl_mask&MD_ACL_DEFAULT)) return -EOPNOTSUPP;
     uint32_t uid,gid;
     int r=birth_attributes(s,parent,name,S_IFREG,&uid,&gid,&mode);
     struct mdi_native_owner owner;
     mdi_leaf_inherited(parent,&owner);
-    return r ? r : mdi_native_mknod_in(s->objects,parent->backing,name,&owner,uid,gid,mode);
+    if (r) return r;
+    const char *prefix;
+    int fd=regular_directory(s,parent,name,&prefix);
+    return mdi_native_mknod_in(fd,prefix,name,&owner,uid,gid,mode);
 }
 int mdi_leaf_create(struct md_inode_store *s,const struct mdi_node *parent,const char *name,int flags,mode_t mode) {
     if (parent->mode<0) return -EOPNOTSUPP;
@@ -83,8 +107,11 @@ int mdi_leaf_create(struct md_inode_store *s,const struct mdi_node *parent,const
     flags&=~(O_CREAT|O_EXCL|O_TRUNC|O_NOFOLLOW|O_NOCTTY);
     struct mdi_native_owner owner;
     mdi_leaf_inherited(parent,&owner);
-    if (!(parent->acl_mask&MD_ACL_DEFAULT) && mdi_native_selectorless(&owner,S_IFREG,uid,gid,mode))
-        return mdi_native_create_in(s->objects,parent->backing,name,flags,&owner,uid,gid,mode);
+    if (!(parent->acl_mask&MD_ACL_DEFAULT) && mdi_native_selectorless(&owner,S_IFREG,uid,gid,mode)) {
+        const char *prefix;
+        int fd=regular_directory(s,parent,name,&prefix);
+        return mdi_native_create_in(fd,prefix,name,flags,&owner,uid,gid,mode);
+    }
     char stage[33],target[NAME_MAX+34];
     r=mdi_name_valid(name);
     if (!r) r=leaf_path(target,parent->backing,name);
@@ -96,7 +123,9 @@ int mdi_leaf_create(struct md_inode_store *s,const struct mdi_node *parent,const
     if (fd<0) return fd;
     /* Only unpublished native births move out of the staging directory. The
      * watch owner uses this exact kernel move cookie to publish CREATE then OPEN. */
-    r=(int)md_host_rename(births,stage,s->objects,target,RENAME_NOREPLACE);
+    const char *selected;
+    int directory=leaf_directory(s,parent,name,target,&selected);
+    r=(int)md_host_rename(births,stage,directory,selected,RENAME_NOREPLACE);
     if (r) { close(fd); unlinkat(births,stage,0); }
     return r ? r : fd;
 }
@@ -116,8 +145,10 @@ int mdi_leaf_mkdir(struct md_inode_store *s,const struct mdi_node *parent,const 
     if (r) return r;
     struct mdi_native_owner owner;
     mdi_leaf_inherited(parent,&owner);
+    const char *selected;
+    int directory=leaf_directory(s,parent,name,target,&selected);
     if (mdi_native_selectorless(&owner,S_IFDIR,uid,gid,mode))
-        return mkdirat(s->objects,target,mode) ? -errno : 0;
+        return mkdirat(directory,selected,mode) ? -errno : 0;
     /* An explicit directory record needs a durable staging barrier, which is
      * a filesystem checkpoint on F2FS. Below a catalogue parent the catalogue
      * allocator is cheaper; below a native parent it would promote the chain. */
@@ -128,7 +159,7 @@ int mdi_leaf_mkdir(struct md_inode_store *s,const struct mdi_node *parent,const 
     if (births<0) return births;
     r=mdi_native_prepare_directory(births,stage,uid,gid,mode,!s->lifetime->temporary);
     if (!r) {
-        r=(int)md_host_rename(births,stage,s->objects,target,RENAME_NOREPLACE);
+        r=(int)md_host_rename(births,stage,directory,selected,RENAME_NOREPLACE);
         if (r) unlinkat(births,stage,AT_REMOVEDIR);
     }
     return r;
@@ -145,15 +176,19 @@ int mdi_leaf_symlink(struct md_inode_store *s,const struct mdi_node *parent,cons
     struct mdi_native_owner owner;
     mdi_leaf_inherited(parent,&owner);
     if (uid!=owner.uid || gid!=owner.gid) return -EOPNOTSUPP;
-    return symlinkat(target,s->objects,path) ? -errno : 0;
+    const char *selected;
+    int directory=leaf_directory(s,parent,name,path,&selected);
+    return symlinkat(target,directory,selected) ? -errno : 0;
 }
 
 static int cached(struct md_inode_store *,const char *,int,const struct stat *,struct mdi_node *,struct mdi_node *);
 static void resolved_parent(struct md_inode_store *,dev_t,ino_t,const struct mdi_node *,const char *);
 struct md_inode_birth {
     struct md_inode_store *store;
-    char parent[33],anchor[33],backing[NAME_MAX+34],stage[33],name[NAME_MAX+1];
-    int catalogue,synchronous,native;
+    struct mdi_node parent;
+    uint64_t parent_epoch;
+    char stage[33],name[NAME_MAX+1];
+    int catalogue,synchronous;
     /* Identity of the pinned body used by the open plan. */
     dev_t device; ino_t inode;
 };
@@ -177,9 +212,11 @@ int mdi_leaf_prepare_birth(struct md_inode_store *s,const struct mdi_node *paren
     birth->store=md_inode_store_retain(s);
     birth->catalogue=parent->mode<0;
     birth->synchronous=!!(flags&O_DSYNC);
-    birth->native=parent->native;
-    strcpy(birth->parent,parent->id); strcpy(birth->backing,parent->backing); strcpy(birth->name,name);
-    strcpy(birth->anchor,parent->native ? parent->anchor : parent->id);
+    birth->parent=*parent;
+    birth->parent.descriptor=0;
+    birth->parent.observed=0;
+    if (parent->native && mdi_window_retained(s)) birth->parent_epoch=s->native_search_epoch;
+    strcpy(birth->name,name);
     r=mdi_random_id(birth->stage);
     /* A catalogue body becomes a flat backing; a native leaf is staged apart. */
     int directory=r ? r : birth->catalogue ? s->objects : mdi_births(s);
@@ -241,8 +278,8 @@ static int catalogue_birth(struct md_inode_birth **owner) {
     struct mdi_node node;
     if (!r) r=mdi_register_object(s,s->lifetime->scope,id,S_IFREG,st.st_mode&07777,st.st_uid,st.st_gid,&st,NULL,&node);
     if (!r) r=mdi_leaf_import_attributes(s,&node,pin);
-    if (!r) r=mdi_add_name(s,birth->parent,birth->name,id);
-    if (!r) r=mdi_event(s,birth->parent,&node,birth->name,IN_CREATE,NULL);
+    if (!r) r=mdi_add_name(s,birth->parent.id,birth->name,id);
+    if (!r) r=mdi_event(s,birth->parent.id,&node,birth->name,IN_CREATE,NULL);
     if (!r) r=mdi_sync(s,s->objects);
     if (!r && birth->synchronous) s->sync_requested=1;
     if (pin>=0) close(pin);
@@ -261,11 +298,21 @@ int md_inode_birth_commit(struct md_inode_birth **owner) {
     int r=mdi_begin(s,0);
     if (r) return r;
     struct mdi_node parent,entry;
-    r=mdi_readonly(s) ? -EROFS : birth->native ? mdi_leaf_resolve(s,birth->anchor,birth->backing,&parent)
-        : mdi_node(s,birth->parent,&parent);
-    if (r==-ESTALE && birth->native) r=-ENOENT;
-    if (!r && (!parent.attached || parent.source || strcmp(parent.id,birth->parent)
-            || strcmp(parent.backing,birth->backing))) r=-ENOENT;
+    const struct mdi_node *initial=&birth->parent;
+    /* The caller may have opened the pin in the same uninterrupted window.
+     * Reuse only the native directory proof, never the destination's absence.
+     * A gate handoff or directory mutation forces a fresh walk. */
+    if (mdi_readonly(s)) r=-EROFS;
+    else if (birth->parent_epoch && mdi_window_retained(s)
+            && birth->parent_epoch==s->native_search_epoch) {
+        parent=*initial;
+        if (s->statistics) ++s->statistics->birth_parent_hits;
+    } else if (initial->native) {
+        r=mdi_leaf_resolve(s,initial->anchor,initial->backing,&parent);
+        if (r==-ESTALE) r=-ENOENT;
+    } else r=mdi_node(s,initial->id,&parent);
+    if (!r && (!parent.attached || parent.source || strcmp(parent.id,initial->id)
+            || strcmp(parent.backing,initial->backing))) r=-ENOENT;
     if (!r && !parent.native) {
         /* Only a catalogue parent can have catalogue names. The revalidated
          * native parent needs only RENAME_NOREPLACE for physical occupancy. */
@@ -277,7 +324,7 @@ int md_inode_birth_commit(struct md_inode_birth **owner) {
     if (!r && birth->catalogue) return catalogue_birth(owner);
     char target[NAME_MAX+34];
     int committed=0;
-    if (!r) r=leaf_path(target,birth->backing,birth->name);
+    if (!r) r=leaf_path(target,initial->backing,birth->name);
     if (!r) {
         int births=birth_directory(birth);
         r=births<0 ? births : (int)md_host_rename(births,birth->stage,s->objects,target,RENAME_NOREPLACE);
@@ -433,13 +480,13 @@ int mdi_leaf_lookup(struct md_inode_store *s,const struct mdi_node *parent,const
         if (entry && entry->epoch==s->native_search_epoch) {
             *out=entry->node;
             out->observed=s->operation_serial;
+            pin->search_hit=1;
             if (s->statistics) ++s->statistics->native_search_hits;
             return 0;
         }
     }
-    int directory=mdi_directory_pin(s,parent);
-    const char *selected=directory<0 ? path : name;
-    if (directory<0) directory=s->objects;
+    const char *selected;
+    int directory=leaf_directory(s,parent,name,path,&selected);
     struct stat st;
     if (pin && pin->regular_error) {
         /* A known type-only rejection must not open an fd. Even O_PATH
@@ -490,6 +537,7 @@ struct native_entry {
 struct mdi_native_cache {
     struct native_entry entries[NATIVE_CACHE_SLOTS];
     struct search_directory search[SEARCH_SLOTS];
+    struct search_directory starts[4];
     struct native_entry *recent;
     uint64_t moves;
 };
@@ -520,6 +568,32 @@ void mdi_leaf_displaced(struct md_inode_store *s) {
 static unsigned slot(dev_t device,ino_t inode) {
     uint64_t key=((uint64_t)inode*UINT64_C(0x9e3779b97f4a7c15))^(uint64_t)device;
     return (unsigned)(key>>32)%NATIVE_CACHE_SLOTS;
+}
+/* An operation-owned origin pins the actual directory inode. A negative
+ * catalogue lookup has just excluded promotion. Only plain, attached search
+ * directories can reuse a path observation under the uninterrupted gate.
+ * The caller still checks search permission and fetches terminal attributes. */
+int mdi_leaf_start(struct md_inode_store *s,int fd,const struct stat *identity,struct mdi_node *out) {
+    struct mdi_native_cache *cache=native_cache(s);
+    struct search_directory *entry=cache ? &cache->starts[slot(identity->st_dev,identity->st_ino)%4] : NULL;
+    if (entry && entry->epoch==s->native_search_epoch
+            && entry->node.device==identity->st_dev && entry->node.inode==identity->st_ino) {
+        *out=entry->node;
+        out->descriptor=fd+1;
+        out->observed=s->operation_serial;
+        if (s->statistics) ++s->statistics->native_start_hits;
+        return 0;
+    }
+    struct stat st;
+    if (fstat(fd,&st)) return -errno;
+    if (st.st_dev!=identity->st_dev || st.st_ino!=identity->st_ino || !S_ISDIR(st.st_mode)) return -ESTALE;
+    int r=mdi_leaf_descriptor(s,fd,&st,out);
+    if (!r && entry && out->native && out->attached && !(st.st_mode&S_ISVTX)) {
+        entry->node=*out;
+        entry->node.descriptor=0;
+        entry->epoch=s->native_search_epoch;
+    }
+    return r;
 }
 static void remember_path(struct md_inode_store *s,struct native_entry *e,const char *backing) {
     e->gate=s->directory_check_epoch;
@@ -763,18 +837,17 @@ int mdi_leaf_attribute_set(struct md_inode_store *s,const struct mdi_node *node,
     r=mdi_native_attribute_set(fd,cap,value,size,mode,!s->lifetime->temporary,&owner);
     close(fd); return r;
 }
+struct attribute_target { struct md_inode_store *store; const struct mdi_node *node; };
+static int import_record(void *context,const void *acl,size_t acl_size,const void *cap,size_t cap_size) {
+    const struct attribute_target *target=context;
+    int r=acl_size ? mdi_acl_store(target->store,target->node,MD_ACL_ACCESS,acl,acl_size) : 0;
+    if (!r && cap_size) r=mdi_file_capability(target->store,target->node,cap,cap_size);
+    return r;
+}
 int mdi_leaf_import_attributes(struct md_inode_store *s,const struct mdi_node *node,int fd) {
-    for (int cap=0;cap<2;++cap) {
-        ssize_t size=mdi_native_attribute(fd,cap,NULL,0);
-        if (size==-ENODATA) continue;
-        if (size<0) return (int)size;
-        void *value=malloc((size_t)size);
-        if (!value) return -ENOMEM;
-        ssize_t n=mdi_native_attribute(fd,cap,value,(size_t)size);
-        int r=n!=size ? (n<0 ? (int)n : -ESTALE) : cap ? mdi_file_capability(s,node,value,(size_t)size)
-            : mdi_acl_store(s,node,MD_ACL_ACCESS,value,(size_t)size);
-        free(value); if (r) return r;
-    }
+    struct attribute_target target={s,node};
+    int r=mdi_native_attributes(fd,import_record,&target);
+    if (r) return r;
     struct mdi_node native=*node; native.native=1; native.descriptor=fd+1;
     return mdi_xattr_virtual_copy(s,node,s,&native);
 }

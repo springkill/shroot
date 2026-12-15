@@ -78,7 +78,8 @@ static int walk(struct md_inode_store *s,int dirfd,const char *path,
     const char *cursor=path;
     struct mdi_node current;
     int r = (path[0] == '/' && !(resolve & RESOLVE_IN_ROOT)) || dirfd == MD_INODE_ROOT
-        ? mdi_node(s, mdi_root(s), &current) : mdi_fd(s, dirfd, &current);
+        ? mdi_node(s, mdi_root(s), &current) : resolve ? mdi_fd(s,dirfd,&current)
+        : mdi_walk_start(s,dirfd,&current);
     if (r==-EXDEV) {
         struct stat native;
         if (fstat(dirfd,&native)) return -errno;
@@ -90,9 +91,15 @@ static int walk(struct md_inode_store *s,int dirfd,const char *path,
     if (current.kind != S_IFDIR) return -ENOTDIR;
     struct mdi_node boundary = current;
     struct mdi_path_prefix prefix;
-    prefix.count=1;
+    prefix.count=prefix.saved=1;
     prefix.nodes[0]=current;
     int remember=!resolve && !current.native && !current.descriptor;
+    if (!resolve && current.native && current.attached && s->identity && mdi_window_retained(s)) {
+        /* A native dirfd is resolved freshly above. A single intermediate
+         * directory is already covered by the component cache. */
+        const char *slash=strchr(path,'/');
+        remember=slash && strchr(slash+1,'/');
+    }
     size_t prefix_length=0;
     if (remember) {
         r=mdi_path_prefix_get(s,path,&prefix,&prefix_length);
@@ -120,6 +127,7 @@ static int walk(struct md_inode_store *s,int dirfd,const char *path,
         int last = !*rest;
         struct mdi_node next;
         int special = !strcmp(name, ".") || !strcmp(name, "..");
+        int search_hit=0;
         if (remember && (last || special)) {
             mdi_path_prefix_put(s,path,prefix_length,&prefix);
             remember=0;
@@ -134,6 +142,7 @@ static int walk(struct md_inode_store *s,int dirfd,const char *path,
             struct mdi_path_pin directory={.fd=-1,.regular_error=-ENOTDIR,.intermediate=!last && !resolve};
             struct mdi_path_pin *selection=!last || (slash && follow!=MDI_ENTRY) ? &directory : pin;
             r=mdi_path_step(s,&current,name,cursor,resolve,&next,last ? attributes : NULL,selection);
+            search_hit=directory.search_hit;
         }
         /* Preserve the first unresolved component for dependency-driven import.
          * Ordinary callers still accept only an absent terminal component. */
@@ -179,7 +188,7 @@ static int walk(struct md_inode_store *s,int dirfd,const char *path,
             return 0;
         }
         if (remember) {
-            if (next.native || next.descriptor || prefix.count==MDI_PATH_PREFIX_DEPTH) {
+            if ((next.native && !search_hit) || next.descriptor || prefix.count==MDI_PATH_PREFIX_DEPTH) {
                 mdi_path_prefix_put(s,path,prefix_length,&prefix); remember=0;
             } else {
                 prefix.nodes[prefix.count++]=next;

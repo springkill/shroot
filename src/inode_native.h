@@ -67,6 +67,8 @@ int mdi_native_chown(int fd, uint32_t uid, uint32_t gid, mode_t mode,bool persis
 int mdi_native_record_prepare(int fd, const struct mdi_native_owner *current);
 int mdi_native_record_select(int fd, bool persistent);
 ssize_t mdi_native_attribute(int fd, int capability, void *, size_t);
+/* The visitor borrows the ACL and file capability from one validated record. */
+int mdi_native_attributes(int fd,int (*visit)(void *,const void *,size_t,const void *,size_t),void *);
 int mdi_native_attribute_set(int fd, int capability, const void *, size_t, mode_t,bool persistent,
         const struct mdi_native_owner *);
 #endif

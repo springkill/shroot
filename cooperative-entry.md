@@ -1033,8 +1033,9 @@ Existing-open resolution and optional birth preparation share one namespace
 walk and store admission. A missing native leaf does not restart resolution in
 a separate create call. Publication still revalidates catalogue occupancy; for
 native destinations `RENAME_NOREPLACE` checks physical occupancy atomically,
-without an additional pathname stat. Physical absence is not cached across
-operations.
+without an additional pathname stat. An exclusive open does not request
+a data pin for an existing terminal name. Physical absence is not cached
+across operations.
 The owned sequence is:
 
 1. Prepare a hidden backing and O_PATH pin with the live guest identity, umask
@@ -1048,7 +1049,9 @@ The owned sequence is:
    including the application's actual CLOEXEC flag.
 3. Revalidate the parent, mount/storage write policy and destination, then
    publish with `RENAME_NOREPLACE`. A native parent has only physical names,
-   so that rename also checks occupancy. Catalogue parents require a separate
+   so that rename also checks occupancy. Its identity and location can be
+   reused only under an uninterrupted store gate with no intervening
+   directory invalidation. Catalogue parents require a separate
    catalogue check. Only this commit makes the FD returnable.
    The watch owner translates the hidden move to CREATE/OPEN exactly once.
 

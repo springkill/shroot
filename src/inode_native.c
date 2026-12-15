@@ -311,13 +311,26 @@ int mdi_native_record_select(int fd,bool persistent) {
     int r=persistent ? sync_metadata(fd) : 0;
     return r ? r : change_mode(fd,METADATA_MODE);
 }
-ssize_t mdi_native_attribute(int fd,int capability,void *out,size_t capacity) {
+static int attributes(int fd,struct metadata_buffer *buffer) {
     struct stat st;
     int r=physical(fd,&st);
     if (r) return r;
     if (!(st.st_mode&S_ISVTX) || S_ISLNK(st.st_mode)) return -ENODATA;
+    return load(fd,NULL,&st,buffer,NULL);
+}
+int mdi_native_attributes(int fd,int (*visit)(void *,const void *,size_t,const void *,size_t),void *context) {
     struct metadata_buffer buffer;
-    r=load(fd,NULL,&st,&buffer,NULL);
+    int r=attributes(fd,&buffer);
+    if (r) return r==-ENODATA ? 0 : r;
+    const struct metadata *p=buffer.record;
+    size_t acl=le32toh(p->acl),cap=le32toh(p->cap);
+    if (acl || cap) r=visit(context,p->data,acl,p->data+acl,cap);
+    release(&buffer);
+    return r;
+}
+ssize_t mdi_native_attribute(int fd,int capability,void *out,size_t capacity) {
+    struct metadata_buffer buffer;
+    int r=attributes(fd,&buffer);
     if (r) return r;
     const struct metadata *p=buffer.record;
     size_t size=le32toh(capability ? p->cap : p->acl),offset=capability ? le32toh(p->acl) : 0;

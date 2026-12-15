@@ -320,7 +320,10 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
     int regular_error=!create && (flags&O_DIRECTORY) ? -ENOTDIR
         : !create && (flags&(O_WRONLY|O_RDWR)) && mdi_readonly(s) ? -EROFS : 0;
     if ((flags&O_TRUNC) && !(flags&MD_O_ACCMODE)) regular_error=0;
-    r=native_plan || regular_error ? mdi_walk_pinned(s,dirfd,path,follow,!!create,resolve,&loc,&pin,regular_error)
+    /* An exclusive create never consumes an existing endpoint. Walk through
+     * the provider and mount checks but do not allocate a throwaway pin. */
+    int need_pin=native_plan && follow!=MDI_ENTRY;
+    r=need_pin || regular_error ? mdi_walk_pinned(s,dirfd,path,follow,!!create,resolve,&loc,&pin,regular_error)
         : mdi_walk_resolved(s,dirfd,path,follow,!!create,resolve,&loc);
     int fd=pin.fd;
     /* The selected provider owns data-open semantics. Do not reject this

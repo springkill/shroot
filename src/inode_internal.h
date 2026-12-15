@@ -79,6 +79,7 @@ struct mdi_directory_pins {
     unsigned count;
     struct { int fd; dev_t device; ino_t inode; } entries[2];
 };
+struct mdi_directory_stream { int fd; struct stat physical; };
 struct md_inode_store {
     unsigned refs;
     sqlite3 *db;
@@ -98,6 +99,7 @@ struct md_inode_store {
     struct mdi_mount_boundary *mount_boundary;
     struct mdi_stat_location *stat_location;
     const struct mdi_directory_pins *directory_pins;
+    const struct mdi_directory_stream *directory_stream;
     struct md_inode_watches *watches;
     struct mdi_fifo_owner *fifos;
     struct md_inode_statistics *statistics;
@@ -194,7 +196,7 @@ struct mdi_location {
 /* Only unconstrained intermediate steps may reuse directory observations.
  * For final native-leaf capture the caller owns fd on success. Metadata
  * and identity come from that exact descriptor. */
-struct mdi_path_pin { int fd,regular_error,intermediate; struct stat physical; };
+struct mdi_path_pin { int fd,regular_error,intermediate,search_hit; struct stat physical; };
 /* Borrowed physical directory, or -1. Never substitutes catalogue admission. */
 int mdi_directory_pin(const struct md_inode_store *,const struct mdi_node *);
 int mdi_overlay_native_name(struct md_inode_store *,const struct mdi_node *,const char *);
@@ -222,9 +224,9 @@ struct mdi_dependency mdi_cache_dependency(struct md_inode_store *,enum mdi_depe
     const void *,size_t,const void *,size_t);
 int mdi_cache_dependencies_current(const struct md_inode_store *,const struct mdi_dependency *,unsigned);
 enum { MDI_PATH_PREFIX_DEPTH=32 };
-/* Only directory prefixes are remembered, never terminal entries, native
- * attributes or authority. Symlinks and constrained walks keep their walker. */
-struct mdi_path_prefix { unsigned count; struct mdi_node nodes[MDI_PATH_PREFIX_DEPTH]; };
+/* Only search directories are remembered, never terminal entries or authority.
+ * Symlinks and constrained walks keep their walker. */
+struct mdi_path_prefix { unsigned count,saved; struct mdi_node nodes[MDI_PATH_PREFIX_DEPTH]; };
 int mdi_path_prefix_get(struct md_inode_store *,const char *,struct mdi_path_prefix *,size_t *);
 void mdi_path_prefix_put(struct md_inode_store *,const char *,size_t,const struct mdi_path_prefix *);
 void mdi_path_cache_destroy(struct md_inode_store *);
@@ -279,6 +281,7 @@ int mdi_node(struct md_inode_store *, const char *, struct mdi_node *);
 int mdi_parent(struct md_inode_store *, const struct mdi_node *, struct mdi_node *);
 int mdi_super_preserve_writer(struct md_inode_store *,struct mdi_node *);
 int mdi_fd(struct md_inode_store *, int, struct mdi_node *);
+int mdi_walk_start(struct md_inode_store *,int,struct mdi_node *);
 int mdi_fd_membership(struct md_inode_store *, int, struct mdi_node *, int *attached);
 int mdi_lookup(struct md_inode_store *, const struct mdi_node *parent, const char *, struct mdi_node *, struct stat *, struct mdi_path_pin *);
 int mdi_catalogue_lookup(struct md_inode_store *, const char *parent, const char *, struct mdi_node *);

@@ -26,6 +26,7 @@ int mdi_leaf_mkdir(struct md_inode_store *,const struct mdi_node *,const char *,
 int mdi_leaf_symlink(struct md_inode_store *,const struct mdi_node *,const char *,const char *target);
 int mdi_leaf_lookup(struct md_inode_store *,const struct mdi_node *parent,const char *name,struct mdi_node *,struct stat *,struct mdi_path_pin *);
 int mdi_leaf_descriptor(struct md_inode_store *,int,const struct stat *,struct mdi_node *);
+int mdi_leaf_start(struct md_inode_store *,int,const struct stat *,struct mdi_node *);
 int mdi_leaf_promote(struct md_inode_store *,struct mdi_node *);
 ssize_t mdi_leaf_attribute(struct md_inode_store *,const struct mdi_node *,int capability,void *,size_t);
 int mdi_leaf_attribute_set(struct md_inode_store *,const struct mdi_node *,int capability,const void *,size_t,mode_t);
