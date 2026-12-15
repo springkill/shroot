@@ -168,6 +168,15 @@ def main():
                 suite.report['passed'] = True
                 suite.command(['rm', '-rf', suite.base])
                 return
+        if args.case in ('all', 'cursor-lease'):
+            output = suite.command([*runner, '--statistics', '--store', suite.base + '/store',
+                                    '--user', '0:0', '--', '/bin/probe', '--directory-flags'])
+            assert 'PASS directory flags after open and stat' in output
+            if args.machine_entry is not False:
+                opens = re.search(r'nativeOpen=(\d+)', output)
+                flags = re.search(r'nativeFlags=(\d+)', output)
+                assert opens and int(opens[1]) >= 120, 'directory opens missed lazy entry'
+                assert flags and int(flags[1]) < 32, 'directory queries still enter the worker'
         if args.case in ('all', 'fd-discovery'):
             output = suite.command([*runner, '--statistics', '--store', suite.base + '/store',
                                    '--user', '0:0', '--', '/bin/probe', '--fd-discovery'])

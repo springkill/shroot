@@ -524,6 +524,36 @@ static void object_queries(void) {
     reap(child);
     puts("PASS object queries: immutable schema, mutable owner, copy faults, close/reuse and policy admission");
 }
+static void directory_flags(void) {
+    for (unsigned i=0;i<128;++i) {
+        int flags=i&1 ? FD_CLOEXEC : 0;
+        int fd=open("/tmp",O_RDONLY|O_DIRECTORY|(flags ? O_CLOEXEC : 0));
+        assert(fd>=0 && discovery_fd(SYS_fcntl,fd,F_GETFD,0)==flags);
+        struct stat st;
+        if (i&2) assert(!fstatat(fd,"",&st,AT_EMPTY_PATH));
+        else assert(!fstat(fd,&st));
+        assert(S_ISDIR(st.st_mode));
+        long status=discovery_fd(SYS_fcntl,fd,F_GETFL,0);
+        assert(status>=0 && (status&O_ACCMODE)==O_RDONLY && !(status&O_PATH));
+        assert(!discovery_fd(SYS_fcntl,fd,F_SETFD,flags));
+        assert(discovery_fd(SYS_fcntl,fd,F_GETFD,0)==flags);
+        assert(!close(fd));
+    }
+    int fd=open("/tmp",O_RDONLY|O_DIRECTORY),alias=dup(fd);
+    assert(fd>=0 && alias>=0);
+    struct stat st;
+    assert(!fstat(fd,&st) && !discovery_fd(SYS_fcntl,fd,F_SETFD,FD_CLOEXEC));
+    assert(discovery_fd(SYS_fcntl,fd,F_GETFD,0)==FD_CLOEXEC);
+    assert(discovery_fd(SYS_fcntl,alias,F_GETFD,0)==0);
+    assert(!fcntl(alias,F_SETFL,O_NONBLOCK) && !fstat(fd,&st));
+    assert(discovery_fd(SYS_fcntl,fd,F_GETFL,0)&O_NONBLOCK);
+    char entries[512];
+    assert(syscall(SYS_getdents64,fd,entries,sizeof(entries))>0);
+    assert(!fstat(alias,&st) && discovery_fd(SYS_lseek,alias,0,SEEK_CUR)>0);
+    assert(!close(alias) && !close(fd));
+    assert(discovery_fd(SYS_fcntl,fd,F_GETFD,0)==-EBADF);
+    puts("PASS directory flags after open and stat, mutable status, independent slot flags and shared cursor");
+}
 static void cursor_contracts(int signal_queries) {
     const char *name="/tmp/cursor-lease";
     int fd=open(name,O_CREAT|O_RDWR,0600); assert(fd>=0);
@@ -2246,6 +2276,9 @@ int main(int argc,char **argv) {
     }
     if (argc>1 && !strcmp(argv[1],"--fd-discovery")) {
         fd_discovery(); return 0;
+    }
+    if (argc>1 && !strcmp(argv[1],"--directory-flags")) {
+        directory_flags(); return 0;
     }
     if (argc>1 && (!strcmp(argv[1],"--cursor-lease") || !strcmp(argv[1],"--cursor-signals"))) {
         cursor_contracts(!strcmp(argv[1],"--cursor-signals")); return 0;
