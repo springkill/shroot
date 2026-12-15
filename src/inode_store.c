@@ -86,7 +86,8 @@ static int create_node(struct md_inode_store *s, int dirfd, const char *path,
     if (!r && !pin && (kind==S_IFDIR || kind==S_IFLNK)) {
         int result=kind==S_IFDIR ? mdi_leaf_mkdir(s,&loc.parent,loc.name,mode)
             : mdi_leaf_symlink(s,&loc.parent,loc.name,target);
-        if (!result && kind==S_IFDIR) mdi_native_search_reset(s);
+        /* An exclusive native creation cannot displace any positive route.
+         * stat projects directory link counts from the live backing. */
         if (result!=-EOPNOTSUPP) return mdi_finish(s,result);
     }
     /* A catalogue entry needs a catalogue parent. */
@@ -506,10 +507,9 @@ int md_inode_unlink(struct md_inode_store *s, int dirfd, const char *path, int f
     if (!r) r=mdi_super_preserve_writer(s,&loc.node);
     if (!r && loc.node.native) {
         int directory=mdi_directory_pin(s,&loc.parent);
-        if (loc.node.kind==S_IFDIR) mdi_native_search_reset(s);
-        mdi_leaf_displaced(s);
         r=unlinkat(directory<0 ? s->objects : directory,
             directory<0 ? loc.node.backing : loc.name,loc.node.kind==S_IFDIR ? AT_REMOVEDIR : 0) ? -errno : 0;
+        if (!r) mdi_leaf_unlinked(s,&loc.node);
         return mdi_finish(s,r);
     }
     if (!r) r=mdi_write(s);

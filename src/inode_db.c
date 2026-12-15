@@ -447,6 +447,15 @@ int mdi_directory_pin(const struct md_inode_store *s,const struct mdi_node *node
             return pins->entries[i].fd;
     return -1;
 }
+/* Consume the in-gate identity check once, before any effect. The store
+ * still resolves promotion, current membership and permissions normally. */
+static int observed_fd(struct md_inode_store *s,int fd,struct stat *st) {
+    const struct mdi_fd_observation *first=s->fd_observation;
+    s->fd_observation=NULL;
+    if (!first || fd!=first->fd || !mdi_window_retained(s)) return 0;
+    *st=first->physical;
+    return 1;
+}
 static int resolve_fd(struct md_inode_store *s,int fd,struct mdi_node *node,int walk) {
     const struct mdi_directory_pins *pins=s->directory_pins;
     if (pins) for (unsigned i=0;i<pins->count;++i) if (pins->entries[i].fd==fd) {
@@ -462,7 +471,9 @@ static int resolve_fd(struct md_inode_store *s,int fd,struct mdi_node *node,int 
         break;
     }
     struct stat st;
-    if (fstat(fd,&st)) return -errno;
+    if (observed_fd(s,fd,&st)) {
+        if (s->statistics) ++s->statistics->metadata_checks;
+    } else if (fstat(fd,&st)) return -errno;
     int r=descriptor_node(s,&st,node);
     return r==-EXDEV ? mdi_leaf_descriptor(s,fd,&st,node) : r;
 }
@@ -576,8 +587,7 @@ int mdi_fd_membership(struct md_inode_store *s, int fd, struct mdi_node *node, i
     struct stat st;
     /* A local getdents already checked this distinct OFD against its origin
      * under this gate. Still resolve its live membership and attachment. */
-    if (s->directory_stream && fd==s->directory_stream->fd && mdi_window_retained(s)) {
-        st=s->directory_stream->physical;
+    if (observed_fd(s,fd,&st)) {
         if (s->statistics) ++s->statistics->stream_checks;
     } else if (fstat(fd, &st)) return -errno;
     if (s->statistics) s->statistics->membership_queries++;
@@ -627,7 +637,9 @@ void mdi_stat_project(const struct mdi_node *node,struct stat *st) {
     /* A catalogue directory's backing contains only native entries, so its
      * physical subdirectories are native child directories. A backing
      * filesystem without directory link counts (btrfs reports 1) adds none. */
-    nlink_t links=node->links;
+    /* A retained search directory may have acquired new subdirectories.
+     * Its host link count is already authoritative for the whole native tree. */
+    nlink_t links=node->native && node->kind==S_IFDIR ? st->st_nlink : node->links;
     if (node->kind==S_IFDIR && !node->native && links && !node->shared && S_ISDIR(st->st_mode) && st->st_nlink>2)
         links+=st->st_nlink-2;
     mdi_stat_project_type(node,st);

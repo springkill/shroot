@@ -90,9 +90,9 @@ static int permission_observed(struct md_inode_store *s,const struct mdi_node *n
     if (observed) st=*observed;
     else error=mdi_permission_stat(s,node,&st);
     if (error || !mode) return error;
+    if (!(node->acl_mask&MD_ACL_ACCESS)) return md_file_permissions(&st,mode,identity);
     if (md_file_dac_override(&st,mode,identity)) return 0;
-    if (node->acl_mask&MD_ACL_ACCESS) return mdi_acl_permission(s,node,identity,mode);
-    return md_file_mode_allows(&st,mode,identity) ? 0 : -EACCES;
+    return mdi_acl_permission(s,node,identity,mode);
 }
 int mdi_permission_as(struct md_inode_store *s,const struct mdi_node *node,int mode,const struct md_identity *identity) {
     return permission_observed(s,node,mode,identity,NULL);
@@ -155,7 +155,7 @@ int mdi_xattr_permission_as(struct md_inode_store *s, const struct mdi_node *nod
     } else if (!r && access != F_OK && strncmp(name,"security.",9) && strncmp(name,"system.",7)) {
         if (!strncmp(name,"user.",5)) {
             struct stat st;
-            r = mdi_stat(s,node,&st);
+            r = mdi_permission_stat(s,node,&st);
             if (!r && !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) r = write ? -EPERM : -ENODATA;
             if (!r && write && S_ISDIR(st.st_mode) && (st.st_mode&S_ISVTX) && ids
                     && ids->uid.fs != st.st_uid && !md_identity_file_capable(ids,st.st_uid,st.st_gid,CAP_FOWNER)) r = -EPERM;
@@ -203,21 +203,23 @@ int mdi_setattr_permission(struct md_inode_store *s, const struct mdi_node *node
     default: return -EINVAL;
     }
 }
+static int native_metadata(struct md_inode_store *s,const struct mdi_node *node,
+        uint32_t uid,uint32_t gid,mode_t mode,int chown) {
+    if (node->kind==S_IFDIR) mdi_native_search_reset(s);
+    struct mdi_native_owner owner;
+    int r=mdi_leaf_owner(s,node,&owner);
+    /* Both operations can use the pin already held by this request. */
+    int borrowed=node->descriptor>0;
+    int fd=r ? -1 : borrowed ? node->descriptor-1 : mdi_backing_open(s,node,O_PATH);
+    if (!r && fd<0) r=fd;
+    if (!r) r=chown ? mdi_native_chown(fd,uid,gid,mode,!s->lifetime->temporary,&owner)
+        : mdi_native_metadata(fd,uid,gid,mode,!s->lifetime->temporary,&owner);
+    if (fd>=0 && !borrowed) close(fd);
+    return r;
+}
 int mdi_metadata(struct md_inode_store *s, const struct mdi_node *node, uint32_t uid, uint32_t gid, mode_t mode) {
     if (uid == UINT32_MAX || gid == UINT32_MAX || (mode & ~07777)) return -EINVAL;
-    if (node->native) {
-        if (node->kind==S_IFDIR) mdi_native_search_reset(s);
-        struct mdi_native_owner owner;
-        int r=mdi_leaf_owner(s,node,&owner);
-        /* A borrowed descriptor already pins this inode; reopening it would
-         * only add an OPEN notification and another descriptor. */
-        int borrowed=node->descriptor>0;
-        int fd=r ? -1 : borrowed ? node->descriptor-1 : mdi_backing_open(s,node,O_PATH);
-        if (!r && fd<0) r=fd;
-        if (!r) r=mdi_native_metadata(fd,uid,gid,mode,!s->lifetime->temporary,&owner);
-        if (fd>=0 && !borrowed) close(fd);
-        return r;
-    }
+    if (node->native) return native_metadata(s,node,uid,gid,mode,0);
     sqlite3_stmt *q = NULL;
     int r = mdi_query_acquire(s, MDI_METADATA, &q);
     if (!r) r = mdi_sql_error(sqlite3_bind_int64(q, 1, uid));
@@ -317,15 +319,16 @@ int md_inode_metadata(struct md_inode_store *s, const struct md_fs_request *q) {
     if (!r) r = mdi_copy_up(s, &node);
     int dir = r ? -1 : mdi_backing_directory(s, &node);
     if (!r && dir < 0) r = dir;
-    if (!r && node.native && q->operation==MD_FS_CHOWN) {
-        if (node.kind==S_IFDIR) mdi_native_search_reset(s);
-        struct mdi_native_owner owner;
-        r=mdi_leaf_owner(s,&node,&owner);
-        int fd=r ? -1 : mdi_backing_open(s,&node,O_PATH);
-        if (!r && fd<0) r=fd;
-        if (!r) r=mdi_native_chown(fd,uid,gid,mode,!s->lifetime->temporary,&owner);
-        if (fd>=0) close(fd);
-    } else if (!r && (ids || node.native) && q->operation != MD_FS_UTIMENS) r = mdi_metadata(s, &node, uid, gid, mode);
+    /* Plain records cannot contain a capability for chown to clear. Only
+     * skip the redundant physical update, after permission and set-ID rules
+     * and before normal event publication. Encoded modes can hide an ACL. */
+    if (!r && (q->operation==MD_FS_CHMOD || q->operation==MD_FS_CHOWN)
+            && !s->overlay && node.attached && mdi_observed_plain(s,&node)
+            && uid==node.uid && gid==node.gid && mode==(mode_t)node.mode) {
+        if (s->statistics) ++s->statistics->unchanged_metadata;
+    } else if (!r && node.native && q->operation==MD_FS_CHOWN)
+        r=native_metadata(s,&node,uid,gid,mode,1);
+    else if (!r && (ids || node.native) && q->operation != MD_FS_UTIMENS) r = mdi_metadata(s, &node, uid, gid, mode);
     else if (!r && q->operation == MD_FS_CHMOD) {
         if (node.kind == S_IFLNK) r = -EOPNOTSUPP;
         else if (q->mode & 06000) r = -ENOTSUP;

@@ -374,20 +374,24 @@ device and inode. A matching backing path and a fresh `fstatat` of the parent
 allow a deep walk to resolve its final component without retracing the chain.
 Descriptor resolution normally obtains the current backing path through
 `/proc`. During an uninterrupted operation window a native open, committed
-birth or validated descriptor lookup can supply the path and parent for a
+birth, same-scope terminal lookup or validated descriptor lookup can supply the path and parent for a
 matching live FD. Other descriptors whose current proc path identifies the
 same parent may reuse that directory identity under the same gate. Requests
-for descriptor attributes still take their own fresh stat. Local renames and
-removals, cache replacement, promotion and release of the store gate retire
-these shortcuts. The store retains no borrowed FD number.
+for descriptor attributes still take their own fresh stat. A successful
+native unlink drops the path for that physical inode. Moves, cache replacement,
+promotion and release of the store gate retire the corresponding shortcuts.
+The store retains no borrowed FD number.
 
 During one uninterrupted store window, ordinary path walks can reuse a plain
 native intermediate directory for search. Each of 32 slots holds the exact
 backing path, parent identity, scope and directory observation. A collision
 can cost a fresh lookup. Every step still checks the current caller's search
-permission and mount placement. A new admission, catalogue write admission,
-directory creation, removal, move, promotion or change to directory mode, owner
-or ACL retires the observations. An operation-owned directory anchor also
+permission and mount placement. An exclusive native mkdir preserves positive
+paths. Directory stat uses the live backing link count. Removing an empty
+native directory retires its physical identity bucket across views, prefixes,
+walk starts and pending births. A new admission, catalogue write admission,
+move, promotion or change to directory mode, owner or ACL retires the
+observations. An operation-owned directory anchor also
 allows an ordinary relative walk to reuse a plain, attached starting directory
 after a negative catalogue check. Four slots hold these observations by device
 and inode. Only the current request supplies the descriptor. Constrained walks,
@@ -395,9 +399,10 @@ encoded directories, final entries and descriptor attributes use live lookup.
 
 A matching directory pin can shorten the host path for lookup, creation,
 rename and removal. The backing length limit still applies to the full name.
-For a separately supplied directory stream, local enumeration can use the
-origin check's physical stat for membership under the same retained gate.
-Attachment and cursor delivery are checked independently.
+For an eligible captured stream or metadata descriptor, the first matching
+inode lookup can consume the origin check's physical stat once under the same
+retained gate. Attachment, promotion, permissions and cursor delivery are
+checked independently.
 
 Each operation reads the final entry's current attributes and record. Checks of
 mode and ownership, including timestamp changes, can reuse that observation
@@ -446,12 +451,20 @@ selected metadata fails explicitly. This requires usable native user xattrs befo
 enabling leaf creation in a store; capability denial must not be inferred away.
 
 Metadata operations use the retained FD, including after rename/unlink.
+For an attached native leaf observed without a metadata selector, an unchanged
+chmod or chown can omit the physical rewrite after permission and set-ID
+checks. Normal logical event publication still applies. Encoded records retain
+ACL updates and capability removal.
 Regular file timestamps use `utimensat(AT_EMPTY_PATH)` directly on the FD,
 including O_PATH. Unsupported operations use its proc magic link. Host
 permission errors propagate. Neither path reopens the former guest pathname.
 Common records are read once into a bounded local buffer; larger ACL records
 use a heap buffer after a size query. Every read validates the complete record,
 and no native-leaf metadata or permission result is retained between operations.
+Under a retained gate a local GET or LIST can use the just-resolved name of
+an attached, selector-free native leaf. Switching providers, policy walks,
+overlays and encoded leaves keep the pinned route. Descriptor lists use
+`flistxattr` and fall back to the proc link on `EBADF` for O_PATH.
 The shared xattr boundary hides physical `user.shroot.` markers. Guest lists
 translate the four exact native overlay markers returned by the host list
 and apply the view and caller visibility rules. The list is never evidence

@@ -152,8 +152,12 @@ int mdi_attributes(struct md_inode_store *s,const struct mdi_node *node,void *da
     sqlite3_stmt *q=NULL;
     int cap=0;
     if(node->native) {
-        ssize_t n=mdi_leaf_attribute(s,node,1,NULL,0);
-        cap=n>=0; if(n<0 && n!=-ENODATA) r=(int)n;
+        /* The live selector already excludes a file capability on a plain
+         * inode. Physical user attributes are still enumerated separately. */
+        if (!mdi_observed_plain(s,node)) {
+            ssize_t n=mdi_leaf_attribute(s,node,1,NULL,0);
+            cap=n>=0; if(n<0 && n!=-ENODATA) r=(int)n;
+        }
     } else {
         r=mdi_prepare(s,"SELECT 1 FROM file_capabilities WHERE object=?1",&q);
         if(!r) r=mdi_bind_id(q,1,node->id);

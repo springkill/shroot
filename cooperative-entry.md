@@ -1228,8 +1228,11 @@ Native attributes and policy are never cached by the window. COW and promotion
 may therefore complete without discarding the gate or replaying preparation.
 Explicit nested read scopes retain their stricter no-write contract and the
 internal pre-effect `MD_OPEN_NEEDS_WRITE` result.
-Directory reads retain their exact OFD and cursor turn; a captured descriptor
-must match the directory anchor before joining the same store window.
+Directory reads retain their exact OFD and cursor turn. For directory reads
+and eligible FD metadata operations, a distinct captured descriptor must
+match the base anchor before joining the store window. The operation checks
+its identity again under the gate. Provider children, device endpoints and
+temporary-file leases cannot use this shortcut.
 An interrupted preflight is not an executed operation: the original
 signal/restart owner retains EINTR/SA_RESTART semantics instead of a saved
 cancellation errno. Ready resource waiters use the same window admission as

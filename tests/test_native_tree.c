@@ -594,6 +594,15 @@ static void retained_search(const char *path) {
     s->identity=&root;
     assert(!md_inode_stat(s,-1,"/a/d/.",0,&st) && st.st_nlink==directory_links(2));
 
+    assert(!md_inode_mkdir(s,-1,"/a/d/added",0755));
+    prefixes=stats.path_prefix_hits;
+    assert(!md_inode_stat(s,-1,"/a/d/.",0,&st) && st.st_nlink==directory_links(3));
+    assert(stats.path_prefix_hits==prefixes+1);
+    assert(md_inode_mkdir(s,-1,"/a/d/added",0755)==-EEXIST);
+    assert(!md_inode_stat(s,-1,"/a/d/file",0,&st) && st.st_size==3);
+    assert(!md_inode_unlink(s,-1,"/a/d/added",AT_REMOVEDIR));
+    assert(!md_inode_stat(s,-1,"/a/d/.",0,&st) && st.st_nlink==directory_links(2));
+
     assert(!md_inode_mkdir(s,dir,"l1",0755) && !md_inode_mkdir(s,dir,"l1/l2",0755));
     int alternate=md_inode_open(s,-1,"/b",O_RDONLY|O_DIRECTORY,0); assert(alternate>=0);
     for (unsigned i=0;i<2;++i) assert(md_inode_stat(s,dir,"l1/l2/absent",0,&st)==-ENOENT);
@@ -679,6 +688,45 @@ static void retained_search(const char *path) {
     audit(s); md_inode_store_close(s);
     puts("PASS native search rechecks identities, permissions, ACL, links, exchange, promotion and gate handoff");
 }
+static void removed_directory(const char *path) {
+    struct md_inode_store *s=open_store(path,1);
+    struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000);
+    s->identity=&root;
+    int top=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(top>=0);
+    assert(!md_inode_import_metadata(s,top,0,0,0755) && !close(top));
+    assert(!md_inode_mkdir(s,-1,"/top",0755) && !md_inode_mkdir(s,-1,"/top/sub",0755));
+    assert(native(s,"/top/sub") && !md_inode_operation_window_begin(s));
+    int old=md_inode_open(s,-1,"/top/sub",O_RDONLY|O_DIRECTORY,0),pin;
+    struct stat st,identity;
+    assert(old>=0 && !fstat(old,&identity));
+    struct mdi_directory_pins pins={.count=1,.entries={{old,identity.st_dev,identity.st_ino}}};
+    s->directory_pins=&pins;
+    struct md_inode_statistics stats={0}; md_inode_measure(s,&stats);
+    for (unsigned i=0;i<4;++i) {
+        assert(md_inode_stat(s,-1,"/top/sub/absent",0,&st)==-ENOENT);
+        assert(md_inode_stat(s,old,"absent",0,&st)==-ENOENT);
+    }
+    assert(stats.path_prefix_hits && stats.native_start_hits);
+    struct md_inode_birth *pending=birth_at(s,old,"pending",&pin);
+    uint64_t epoch=s->native_search_epoch;
+    assert(md_inode_unlink(s,-1,"/top",AT_REMOVEDIR)==-ENOTEMPTY);
+    assert(!md_inode_unlink(s,-1,"/top/sub",AT_REMOVEDIR));
+    assert(!md_inode_mkdir(s,-1,"/top/sub",0700) && s->native_search_epoch==epoch);
+    assert(md_inode_birth_commit(&pending)==-ENOENT && pending && !stats.birth_parent_hits);
+    assert(!md_inode_birth_discard(&pending) && !close(pin));
+    assert(md_inode_create(s,old,"through-old",0644)==-ENOENT);
+    assert(!md_inode_stat(s,old,".",0,&st) && !st.st_nlink && st.st_ino==identity.st_ino);
+    s->identity=&user;
+    assert(md_inode_stat(s,-1,"/top/sub/absent",0,&st)==-EACCES);
+    s->identity=&root;
+    assert(md_inode_stat(s,-1,"/top/sub/pending",0,&st)==-ENOENT);
+    assert(md_inode_stat(s,-1,"/top/sub/through-old",0,&st)==-ENOENT);
+    assert(!md_inode_stat(s,-1,"/top/sub/.",0,&st) && st.st_ino!=identity.st_ino);
+    s->directory_pins=NULL;
+    assert(!close(old) && !md_inode_operation_window_end(s));
+    md_inode_measure(s,NULL); audit(s); md_inode_store_close(s);
+    puts("PASS rmdir retires the removed directory's prefix, origin and pending birth across name reuse");
+}
 static void retained_set(const char *path) {
     struct md_inode_store *s=open_store(path,1);
     struct md_identity root=md_identity_new(0,0); s->identity=&root;
@@ -704,6 +752,24 @@ static void retained_set(const char *path) {
     }
     assert(dup2(fd[0],fd[1])==fd[1]);
     assert(!md_inode_fstat(s,fd[1],&st) && st.st_ino==ino[0]);
+    struct md_inode_statistics stats={0};
+    md_inode_measure(s,&stats);
+    assert(!md_inode_stat(s,-1,"/a/file0",0,&st) && st.st_ino==ino[0]);
+    assert(!md_inode_fstat(s,fd[1],&st) && stats.native_path_hits==1);
+    /* An unrelated removal leaves this path usable unless its physical
+     * identity collides with the same bounded slot. */
+    int retained=0;
+    for (unsigned i=3;i<COUNT && !retained;++i) {
+        assert(!md_inode_stat(s,-1,"/a/file0",0,&st));
+        test_format(name,sizeof(name),"/a/file%u",i);
+        assert(!md_inode_unlink(s,-1,name,0));
+        uint64_t before=stats.native_path_hits;
+        assert(!md_inode_fstat(s,fd[1],&st) && st.st_ino==ino[0] && st.st_nlink==1);
+        retained=stats.native_path_hits>before;
+        assert(!md_inode_fstat(s,fd[i],&st) && st.st_ino==ino[i] && !st.st_nlink);
+    }
+    assert(retained);
+    md_inode_measure(s,NULL);
     assert(!md_inode_rename(s,-1,"/a",-1,"/b",0));
     assert(!md_inode_path(s,fd[1],actual,sizeof(actual)) && !strcmp(actual,"/b/file0"));
     assert(!md_inode_unlink(s,-1,"/b/file0",0));
@@ -897,6 +963,7 @@ int main(int argc,char **argv) {
     test_format(store,sizeof(store),"%s/retained",argv[1]); retained_open(store);
     test_format(store,sizeof(store),"%s/search",argv[1]); retained_search(store);
     test_format(store,sizeof(store),"%s/window-birth",argv[1]); retained_birth(store);
+    test_format(store,sizeof(store),"%s/removed-directory",argv[1]); removed_directory(store);
     test_format(store,sizeof(store),"%s/set",argv[1]); retained_set(store);
     test_format(store,sizeof(store),"%s/cursors",argv[1]); native_cursors(store);
     test_format(store,sizeof(store),"%s/promotion",argv[1]); promotion(store);

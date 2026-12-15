@@ -307,9 +307,9 @@ struct md_inode_store *md_fs_context_operation_window(const struct md_fs_context
          * A foreign or detached anchor may enter another provider/store. */
         if (!origin || !mounts || origin->view!=mounts || origin->mount!=&mounts->base) return NULL;
         if (q->directory[i]!=md_fs_anchor_fd(origin)) {
-            /* Directory bytes use the captured OFD, never its O_PATH pin.
-             * Cursor ownership still precedes this bounded store window. */
-            if (q->operation!=MD_FS_GETDENTS || origin->kind!=S_IFDIR
+            /* This preflight selects a store. The actual operation checks
+             * the live descriptor again after acquiring the gate. */
+            if (i || !md_view_observable_fd(q,origin)
                     || md_fs_anchor_check_fd(origin,q->directory[i])) return NULL;
         }
     }
@@ -622,7 +622,7 @@ static void inode_execute(struct md_filesystem *fs,
         break;
     case MD_FS_CHMOD: case MD_FS_CHOWN: case MD_FS_ACCESS: case MD_FS_UTIMENS:
         r = md_inode_metadata(s, q); break;
-    case MD_FS_XATTR_OBJECT:
+    case MD_FS_XATTR: case MD_FS_XATTR_OBJECT:
         md_inode_xattr_origin(s,q,out,output,md_fs_anchor_native_leaf(q->origin[0],s,first)); return;
     case MD_FS_REOPEN:
         r=md_catalogue_reopen(images,s,first,(int)q->flags,!!(q->mode&MD_FS_REOPEN_MUTABLE),

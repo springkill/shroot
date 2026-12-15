@@ -112,15 +112,23 @@ int mdi_xattr_virtual_set(struct md_inode_store *s,const struct mdi_node *node,
 int mdi_xattr_host_private(const char *name) {
     return !strcmp(name,"security.selinux") || mdi_native_private_attribute(name);
 }
+static ssize_t host_names(int fd,const char *path,int follow,char *names,size_t capacity) {
+    if (fd>=0) {
+        ssize_t n=flistxattr(fd,names,capacity);
+        /* O_PATH pins need the proc link. Preserve host policy failures. */
+        if (n>=0 || errno!=EBADF) return n;
+    }
+    return follow ? listxattr(path,names,capacity) : llistxattr(path,names,capacity);
+}
 /* Guest lists translate only the control names returned by this kernel list.
  * Never use a missing name as proof for GET, copy, promotion or backup. */
-static ssize_t native_names(const char *path,int follow,char **out,char *local,size_t capacity,unsigned *listed) {
+static ssize_t native_names(int fd,const char *path,int follow,char **out,char *local,size_t capacity,unsigned *listed) {
     *out=NULL;
     char *names=local;
-    ssize_t size=follow ? listxattr(path,names,capacity) : llistxattr(path,names,capacity);
+    ssize_t size=host_names(fd,path,follow,names,capacity);
     if (size<0 && capacity && errno==ERANGE) {
         capacity=0;
-        size=follow ? listxattr(path,NULL,0) : llistxattr(path,NULL,0);
+        size=host_names(fd,path,follow,NULL,0);
     }
     if (size<0) return -errno;
     if (size>MD_FS_VALUE_MAX) return -E2BIG;
@@ -128,7 +136,7 @@ static ssize_t native_names(const char *path,int follow,char **out,char *local,s
     if ((size_t)size>capacity) {
         names=malloc((size_t)size);
         if (!names) return -ENOMEM;
-        size=follow ? listxattr(path,names,(size_t)size) : llistxattr(path,names,(size_t)size);
+        size=host_names(fd,path,follow,names,(size_t)size);
     }
     int error=size<0 ? -errno : 0;
     size_t length=0;
@@ -147,7 +155,7 @@ static ssize_t native_names(const char *path,int follow,char **out,char *local,s
     *out=names; return (ssize_t)length;
 }
 ssize_t mdi_xattr_native_names(const char *path,int follow,char **out) {
-    return native_names(path,follow,out,NULL,0,NULL);
+    return native_names(-1,path,follow,out,NULL,0,NULL);
 }
 ssize_t mdi_xattr_get(struct md_inode_store *s,const struct mdi_node *node,
         const char *name,void *out,size_t capacity) {
@@ -246,7 +254,7 @@ ssize_t mdi_xattr_names(struct md_inode_store *s,const struct mdi_node *node,
     }
     char target[NAME_MAX+96]; if (!r) r=mdi_backing_path(s,node,target,sizeof(target));
     char local[256],*names=NULL;
-    ssize_t bytes=r ? 0 : native_names(target,!!node->descriptor,&names,local,sizeof(local),
+    ssize_t bytes=r ? 0 : native_names(node->descriptor-1,target,!!node->descriptor,&names,local,sizeof(local),
         node->native && !internal ? &present : NULL);
     if (bytes<0) r=(int)bytes;
     replaced|=present;
@@ -269,10 +277,30 @@ void md_inode_xattr_origin(struct md_inode_store *s,const struct md_fs_request *
     int set=q->mode==MD_FS_XATTR_SET,remove=q->mode==MD_FS_XATTR_REMOVE;
     int write=set || remove,list=q->mode==MD_FS_XATTR_LIST;
     const char *name=q->path[1] ? q->path[1] : "";
+    int path=q->operation==MD_FS_XATTR && q->path[0] && *q->path[0];
+    if (path && (write || !s->native_files || !s->identity || s->overlay || s->landlock
+            || !mdi_window_retained(s))) { out->error=-EXDEV; return; }
     int r=mdi_begin(s,write);
     if (r) { out->error=r; return; }
     struct mdi_node node;
-    if (!write && s->identity && !s->overlay && native_leaf) {
+    if (path) {
+        /* The walk validates each ancestor and mount, then observes the
+         * physical leaf under this gate. Its resolved name is stable until
+         * the read finishes. Keep encoded and special entries on the pinned
+         * path, including their ACL and capability decoding. */
+        struct mdi_location loc;
+        r=mdi_walk(s,q->directory[0],q->path[0],
+            q->flags&AT_SYMLINK_NOFOLLOW ? MDI_NOFOLLOW : MDI_FOLLOW,0,&loc);
+        if (!r && (loc.special || !loc.node.attached || !mdi_observed_plain(s,&loc.node))) r=-EXDEV;
+        if (!r) {
+            node=loc.node;
+            if (s->statistics) ++s->statistics->native_xattr_reads;
+            /* A selector-less leaf cannot carry guest security records.
+             * Never expose matching host names as their values. */
+            if (!list && (!strcmp(name,MD_ACL_ACCESS_NAME) || !strcmp(name,MD_ACL_DEFAULT_NAME)
+                    || !strcmp(name,MD_FILE_CAPABILITY_NAME))) r=-ENODATA;
+        }
+    } else if (!write && s->identity && !s->overlay && native_leaf) {
         struct stat st;
         /* Membership belongs to the retained pin; metadata and promotion are
          * still read in this operation. Mutations need their dentry identity. */
