@@ -326,8 +326,16 @@ static void descriptor_lease(void) {
     assert(!md_fd_view_query(SYS_fcntl,args,0,0));
     md_entry_set_worker_fd(&c,63,1); assert(md_entry_worker_fd(&c,63));
     md_entry_set_worker_fd(&c,127,0); assert(md_entry_worker_fd(&c,63));
+    for (unsigned fd=64;fd<1024;++fd) md_entry_set_worker_fd(&c,fd,1);
+    for (unsigned fd=63;fd<1024;++fd) assert(md_entry_worker_fd(&c,fd));
     md_entry_set_worker_fd(&c,1024,1); assert(md_entry_worker_fd(&c,1024));
     assert(!md_entry_worker_fd(&c,63) && !md_entry_worker_fd(&c,0));
+    for (unsigned fd=64;fd<1024;++fd) {
+        assert(md_entry_worker_fd(&c,fd));
+        md_entry_set_worker_fd(&c,fd,0);
+        assert(!md_entry_worker_fd(&c,fd));
+    }
+    md_entry_set_worker_fd(&c,0,0); assert(md_entry_worker_fd(&c,1024));
     md_entry_set_worker_fd(&c,1024,0); assert(!md_entry_worker_fd(&c,1024));
     puts("PASS native descriptor lease: exact FD or successful open, cancellation, failure and revocation");
 }

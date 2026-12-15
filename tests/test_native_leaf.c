@@ -77,7 +77,13 @@ ssize_t __real_getxattr(const char *,const char *,void *,size_t);
 ssize_t __wrap_getxattr(const char *path,const char *name,void *value,size_t size) {
     ++gets; return __real_getxattr(path,name,value,size);
 }
-static int lists,list_error,hide_names;
+static int lists,fd_lists,list_error,hide_names;
+ssize_t __real_flistxattr(int,char *,size_t);
+ssize_t __wrap_flistxattr(int fd,char *names,size_t size) {
+    ++lists; ++fd_lists;
+    if (list_error) { errno=list_error; return -1; }
+    return hide_names ? 0 : __real_flistxattr(fd,names,size);
+}
 ssize_t __real_listxattr(const char *,char *,size_t);
 ssize_t __wrap_listxattr(const char *path,char *names,size_t size) {
     ++lists;
@@ -854,8 +860,8 @@ static void listed_controls(struct md_inode_store *s,int dir) {
     struct mdi_node node;
     char names[1024];
     assert(!mdi_begin(s,0) && !mdi_fd(s,fd,&node));
-    gets=lists=0;
-    assert(!mdi_xattr_names(s,&node,NULL,0,0) && !gets && lists==1);
+    gets=lists=fd_lists=0;
+    assert(!mdi_xattr_names(s,&node,NULL,0,0) && !gets && lists==1 && fd_lists==1);
     assert(!mdi_finish(s,0));
     const char *keys[]={"user.overlay.whiteout","user.overlay.opaque","trusted.overlay.whiteout","trusted.overlay.opaque"};
     struct md_fs_request q={.operation=MD_FS_XATTR_OBJECT,.directory={fd,-1},
@@ -866,9 +872,17 @@ static void listed_controls(struct md_inode_store *s,int dir) {
     }
     assert(!fsetxattr(fd,"user.shroot.overlay.12","x",1,0));
     assert(!fsetxattr(fd,"user.visible","x",1,0));
+    int pin=md_inode_open(s,dir,"list",O_PATH,0);
+    assert(pin>=0 && !mdi_begin(s,0) && !mdi_fd(s,pin,&node));
+    lists=fd_lists=0;
+    ssize_t pinned=mdi_xattr_names(s,&node,names,sizeof(names),0);
+    assert(pinned>0 && contains(names,pinned,"user.visible") && lists==2 && fd_lists==1);
+    assert(!mdi_finish(s,0) && !close(pin));
     assert(!mdi_begin(s,0) && !mdi_fd(s,fd,&node) && node.native);
+    lists=fd_lists=0;
     list_error=EACCES;
     assert(mdi_xattr_names(s,&node,names,sizeof(names),0)==-EACCES);
+    assert(lists==1 && fd_lists==1);
     list_error=0; hide_names=1;
     assert(!mdi_xattr_names(s,&node,names,sizeof(names),0));
     assert(mdi_xattr_get(s,&node,keys[0],names,sizeof(names))==1 && names[0]=='y');
@@ -903,6 +917,38 @@ static void listed_controls(struct md_inode_store *s,int dir) {
     assert(!mdi_finish(s,0) && !close(fd) && !md_inode_unlink(s,dir,"list",0));
     puts("PASS native xattr listing, control visibility, large lists, removal and backup");
 }
+static void plain_attributes(struct md_inode_store *s,int dir) {
+    int fd=md_inode_create(s,dir,"plain-meta",0644);
+    assert(fd>=0 && native_node(s,fd));
+    struct md_fs_request change={.operation=MD_FS_CHMOD,.directory={fd,-1},.mode=0644};
+    struct md_inode_statistics stats={0};
+    md_inode_measure(s,&stats);
+    assert(!md_inode_operation_window_begin(s));
+    assert(!md_inode_metadata(s,&change) && stats.unchanged_metadata==1);
+    change.operation=MD_FS_CHOWN;
+    assert(!md_inode_metadata(s,&change) && stats.unchanged_metadata==2);
+    struct md_fs_request read={.operation=MD_FS_GETCAP,.directory={fd,-1}};
+    const uint32_t capability[5]={0x02000001,1,0,0,0};
+    uint32_t data[5];
+    assert(md_inode_capability(s,&read,data,sizeof(data))==-ENODATA);
+    struct mdi_node node;
+    assert(!mdi_begin(s,1) && !mdi_fd(s,fd,&node) && mdi_observed_plain(s,&node));
+    assert(!mdi_file_capability(s,&node,capability,sizeof(capability)) && !mdi_finish(s,0));
+    /* The projected mode still looks plain. The selected record now has a
+     * capability that a same-owner chown must clear. */
+    assert(md_inode_capability(s,&read,data,sizeof(data))==(int)sizeof(data));
+    assert(!memcmp(data,capability,sizeof(data)));
+    assert(!mdi_begin(s,0) && !mdi_fd(s,fd,&node) && !mdi_observed_plain(s,&node));
+    char names[128];
+    int n=mdi_attributes(s,&node,names,sizeof(names));
+    assert(n>0 && contains(names,n,"security.capability") && !mdi_finish(s,0));
+    assert(!md_inode_metadata(s,&change) && stats.unchanged_metadata==2);
+    assert(md_inode_capability(s,&read,data,sizeof(data))==-ENODATA);
+    assert(!md_inode_operation_window_end(s));
+    md_inode_measure(s,NULL);
+    assert(!close(fd) && !md_inode_unlink(s,dir,"plain-meta",0));
+    puts("PASS plain metadata skips unchanged storage only while no capability is selected");
+}
 static void hybrid(const char *path) {
     struct md_inode_store *s; assert(!md_inode_store_open(path,1,&s));
     struct md_identity ids=md_identity_new(0,0); s->identity=&ids;
@@ -912,6 +958,7 @@ static void hybrid(const char *path) {
     stat_observation(s,dir,path);
     sibling_paths(s,dir);
     listed_controls(s,dir);
+    plain_attributes(s,dir);
     stat_replacement(s,dir);
     stable_source(s,dir);
     int managed=md_inode_create(s,dir,"trusted-metadata",0644); assert(managed>=0 && native_node(s,managed));

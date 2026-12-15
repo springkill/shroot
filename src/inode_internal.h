@@ -79,7 +79,7 @@ struct mdi_directory_pins {
     unsigned count;
     struct { int fd; dev_t device; ino_t inode; } entries[2];
 };
-struct mdi_directory_stream { int fd; struct stat physical; };
+struct mdi_fd_observation { int fd; struct stat physical; };
 struct md_inode_store {
     unsigned refs;
     sqlite3 *db;
@@ -99,7 +99,7 @@ struct md_inode_store {
     struct mdi_mount_boundary *mount_boundary;
     struct mdi_stat_location *stat_location;
     const struct mdi_directory_pins *directory_pins;
-    const struct mdi_directory_stream *directory_stream;
+    const struct mdi_fd_observation *fd_observation;
     struct md_inode_watches *watches;
     struct mdi_fifo_owner *fifos;
     struct md_inode_statistics *statistics;
@@ -128,8 +128,8 @@ struct md_inode_store {
     sqlite3_int64 locked_version;
     unsigned directory_check_count;
     uint64_t directory_check_epoch;
-    /* A directory mutation can change a search component or its link count
-     * without changing a catalogue row. Do not discard unrelated FD proofs. */
+    /* Moves and permission changes can affect an entire native subtree.
+     * Removing an empty directory instead retires its backing dependency. */
     uint64_t native_search_epoch;
     struct mdi_directory_check directory_checks[256];
     sqlite3_stmt *queries[MDI_QUERY_COUNT];
@@ -181,6 +181,9 @@ struct mdi_node {
     /* A positive descriptor borrows fd+1 only for the enclosing operation,
      * including after unlink or pathname reuse. */
     int native, descriptor;
+    /* The physical observation had no selected metadata record. Never
+     * infer this from the projected mode, which can hide ACLs or caps. */
+    int selectorless;
     /* For a native node, the store operation validating this observation
      * under the gate, or 0, and the owner inherited from its parent. */
     uint64_t observed;
@@ -188,6 +191,10 @@ struct mdi_node {
     /* Logical inode of a native parent observed during this walk, for '..'. */
     ino_t native_parent_inode;
 };
+static inline int mdi_observed_plain(const struct md_inode_store *s,const struct mdi_node *node) {
+    return s->locked && node->native && node->selectorless && node->observed
+        && node->observed==s->operation_serial;
+}
 struct mdi_location {
     struct mdi_node node, parent;
     char name[NAME_MAX+1];
@@ -222,6 +229,8 @@ struct mdi_dependency { unsigned slot; uint64_t version; };
 uint64_t mdi_cache_epoch(const struct md_inode_store *);
 struct mdi_dependency mdi_cache_dependency(struct md_inode_store *,enum mdi_dependency_kind,
     const void *,size_t,const void *,size_t);
+struct mdi_dependency mdi_cache_backing(struct md_inode_store *,const struct mdi_node *);
+void mdi_cache_rmdir(struct md_inode_store *,const struct mdi_node *);
 int mdi_cache_dependencies_current(const struct md_inode_store *,const struct mdi_dependency *,unsigned);
 enum { MDI_PATH_PREFIX_DEPTH=32 };
 /* Only search directories are remembered, never terminal entries or authority.

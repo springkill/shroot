@@ -145,6 +145,18 @@ struct mdi_dependency mdi_cache_dependency(struct md_inode_store *s,enum mdi_dep
     unsigned slot=dependency(kind,id,length,name,size);
     return (struct mdi_dependency){slot,s->read_cache->dependencies[slot]};
 }
+struct mdi_dependency mdi_cache_backing(struct md_inode_store *s,const struct mdi_node *node) {
+    uint64_t physical[]={node->device,node->inode};
+    return mdi_cache_dependency(s,MDI_DEP_BACKING,physical,sizeof(physical),NULL,0);
+}
+void mdi_cache_rmdir(struct md_inode_store *s,const struct mdi_node *node) {
+    /* An empty native directory has no surviving descendants. Retire every
+     * proof of its identity, including a pending birth and any other view.
+     * A hash collision only costs a new walk. */
+    if (!mdi_cache_epoch(s)) { mdi_native_search_reset(s); return; }
+    struct mdi_dependency d=mdi_cache_backing(s,node);
+    ++s->read_cache->dependencies[d.slot];
+}
 static int current(const struct mdi_read_cache *cache,const struct mdi_cache_entry *entry) {
     return entry->valid && entry->epoch==cache->epoch
         && dependencies_current(cache,entry->dependencies,entry->dependency_count);

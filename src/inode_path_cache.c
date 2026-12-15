@@ -130,7 +130,8 @@ void mdi_path_prefix_put(struct md_inode_store *s,const char *path,size_t length
         struct prefix_node *node=&p->nodes[i];
         node->node=proof->nodes[i];
         node->node.descriptor=0;
-        node->dependencies[0]=mdi_cache_dependency(s,MDI_DEP_OBJECT,node->node.id,32,NULL,0);
+        node->dependencies[0]=node->node.native ? mdi_cache_backing(s,&node->node)
+            : mdi_cache_dependency(s,MDI_DEP_OBJECT,node->node.id,32,NULL,0);
         if (!i) continue;
         while (*cursor=='/') ++cursor;
         const char *end=cursor; while (*end && *end!='/') ++end;

@@ -170,16 +170,16 @@ static void directory_identity(struct md_filesystem *fs) {
     assert(!md_inode_operation_window_begin(s));
     md_fs_execute(fs,&scan,&result,&listing);
     assert(!result.error && result.size>48 && position>0 && stats.stream_checks==1);
-    assert(!s->directory_stream && !s->directory_pins && lseek(stream,0,SEEK_CUR)==0);
+    assert(!s->fd_observation && !s->directory_pins && lseek(stream,0,SEEK_CUR)==0);
     int other=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(other>=0);
     scan.directory[0]=other;
     md_fs_execute(fs,&scan,&result,&listing);
-    assert(result.error==-ESTALE && !s->directory_stream && lseek(other,0,SEEK_CUR)==0);
+    assert(result.error==-ESTALE && !s->fd_observation && lseek(other,0,SEEK_CUR)==0);
     assert(!close(other));
     scan.directory[0]=file;
     assert(!md_fs_context_operation_window(&context,&scan,0));
     md_fs_execute(fs,&scan,&result,&listing);
-    assert(result.error==-ESTALE && !s->directory_stream && stats.stream_checks==1);
+    assert(result.error==-ESTALE && !s->fd_observation && stats.stream_checks==1);
     assert(!md_inode_operation_window_end(s));
     md_inode_measure(s,NULL);
     puts("PASS directory stream membership checks the captured OFD without advancing its cursor");
@@ -237,6 +237,105 @@ static void directory_identity(struct md_filesystem *fs) {
     md_fs_anchor_release(base);
     s->identity=previous; md_identity_release(&owner); md_identity_release(&user);
     puts("PASS directory identity pins: live permissions, rename, size, unlink and operation-local lifetime");
+}
+static void descriptor_metadata(const char *base) {
+    char path[PATH_MAX];
+    test_format(path,sizeof(path),"%s/descriptor-metadata",base);
+    struct md_inode_store *s;
+    assert(!md_inode_store_open(path,1,&s));
+    struct md_filesystem view={.store=s},*fs=&view;
+    assert(!md_fs_mounts_open(fs,NULL,0));
+    struct md_identity owner=md_identity_new(0,0),other=md_identity_new(1000,1000);
+    s->identity=&owner;
+    /* The fixture root uses host permissions. Create a guest-owned parent
+     * so these entries exercise the plain native representation. */
+    assert(!md_inode_mkdir(s,-1,"/fd-area",0755));
+    int fd=md_inode_create(s,-1,"/fd-area/fd-meta",0644);
+    int wrong=md_inode_create(s,-1,"/fd-area/fd-other",0644);
+    assert(fd>=0 && wrong>=0);
+    struct md_fs_anchor *file=anchor(fs,"/fd-area/fd-meta");
+    struct md_fs_context c={.filesystem=fs};
+    struct md_fs_request q={.operation=MD_FS_CHMOD,.origin={file,NULL},
+        .directory={fd,-1},.mode=0600};
+    struct md_fs_result result;
+    struct md_inode_statistics stats={0};
+    assert(md_fs_context_operation_window(&c,&q,0)==s);
+    assert(!md_inode_operation_window_begin(s));
+    md_inode_measure(s,&stats);
+    md_fs_execute(fs,&q,&result,NULL);
+    assert(!result.error && !s->fd_observation && stats.metadata_checks==1);
+    struct stat st;
+    assert(!md_inode_stat(s,-1,"/fd-area/fd-meta",0,&st) && (st.st_mode&07777)==0600);
+    q.directory[0]=wrong;
+    assert(!md_fs_context_operation_window(&c,&q,0));
+    md_fs_execute(fs,&q,&result,NULL);
+    assert(result.error==-ESTALE && !s->fd_observation && stats.metadata_checks==1);
+    assert(!md_inode_stat(s,-1,"/fd-area/fd-other",0,&st) && (st.st_mode&07777)==0644);
+    q.directory[0]=fd;
+    s->identity=&other;
+    q.mode=0777;
+    md_fs_execute(fs,&q,&result,NULL);
+    assert(result.error==-EPERM && !s->fd_observation && stats.metadata_checks==2);
+    s->identity=&owner;
+    q.operation=MD_FS_UTIMENS;
+    q.attributes.seconds[0]=1000; q.attributes.seconds[1]=1234;
+    assert(md_fs_context_operation_window(&c,&q,0)==s);
+    md_fs_execute(fs,&q,&result,NULL);
+    assert(!result.error && !s->fd_observation && stats.metadata_checks==3);
+    assert(!md_inode_stat(s,-1,"/fd-area/fd-meta",0,&st) && st.st_mtim.tv_sec==1234 && (st.st_mode&07777)==0600);
+    q.operation=MD_FS_FXATTR; q.mode=MD_FS_XATTR_GET; q.path[1]="user.missing";
+    assert(md_fs_context_operation_window(&c,&q,0)==s);
+    md_fs_execute(fs,&q,&result,NULL);
+    assert(result.error==-ENODATA && !s->fd_observation && stats.metadata_checks==4);
+    q.directory[0]=md_fs_anchor_fd(file);
+    md_fs_execute(fs,&q,&result,NULL);
+    assert(result.error==-EBADF && !s->fd_observation && stats.metadata_checks==4);
+    assert(!md_inode_symlink(s,"fd-meta",-1,"/fd-area/fd-alias"));
+    q=(struct md_fs_request){.operation=MD_FS_XATTR,.mode=MD_FS_XATTR_SET,.directory={-1,-1},
+        .path={"/fd-area/fd-meta","user.sample"},.value="yes",.value_size=3,.capacity=3};
+    md_fs_execute(fs,&q,&result,NULL);
+    assert(!result.error && !stats.native_xattr_reads);
+    char names[256];
+    struct md_fs_output output={.data=names,.capacity=sizeof(names)};
+    q.value=NULL; q.value_size=0; q.mode=MD_FS_XATTR_GET;
+    q.path[0]="/fd-area/fd-alias"; q.capacity=sizeof(names);
+    md_fs_execute(fs,&q,&result,&output);
+    assert(!result.error && result.size==3 && !memcmp(names,"yes",3) && stats.native_xattr_reads==1);
+    q.flags=AT_SYMLINK_NOFOLLOW;
+    md_fs_execute(fs,&q,&result,&output);
+    assert(result.error==-ENODATA);
+    q.flags=0; q.path[0]="/fd-area/fd-meta";
+    s->identity=&other;
+    md_fs_execute(fs,&q,&result,&output);
+    assert(result.error==-EACCES);
+    s->identity=&owner;
+    q.mode=MD_FS_XATTR_LIST; q.path[1]=NULL; q.capacity=1;
+    md_fs_execute(fs,&q,&result,&output);
+    assert(result.error==-ERANGE);
+    q.capacity=sizeof(names);
+    md_fs_execute(fs,&q,&result,&output);
+    assert(!result.error && result.size==sizeof("user.sample") && !strcmp(names,"user.sample"));
+    q.mode=MD_FS_XATTR_GET; q.path[1]="system.posix_acl_access";
+    md_fs_execute(fs,&q,&result,&output);
+    assert(result.error==-ENODATA);
+    assert(!md_inode_unlink(s,-1,"/fd-area/fd-alias",0));
+    uint64_t reads=stats.native_xattr_reads;
+    assert(!md_inode_link(s,-1,"/fd-area/fd-meta",-1,"/fd-area/fd-alias",0));
+    q.path[0]="/fd-area/fd-alias"; q.path[1]="user.sample";
+    md_fs_execute(fs,&q,&result,&output);
+    assert(!result.error && result.size==3 && !memcmp(names,"yes",3) && stats.native_xattr_reads==reads);
+    assert(!md_inode_unlink(s,-1,"/fd-area/fd-alias",0));
+    md_inode_measure(s,NULL);
+    assert(!md_inode_operation_window_end(s));
+    md_fs_anchor_release(file);
+    assert(!close(fd) && !close(wrong));
+    assert(!md_inode_unlink(s,-1,"/fd-area/fd-meta",0) && !md_inode_unlink(s,-1,"/fd-area/fd-other",0));
+    assert(!md_inode_unlink(s,-1,"/fd-area",AT_REMOVEDIR));
+    s->identity=NULL; md_identity_release(&owner); md_identity_release(&other);
+    md_fs_mounts_close(fs);
+    md_inode_store_close(s);
+    puts("PASS descriptor metadata checks live identity, flags and credentials in each operation");
+    puts("PASS path xattr reads follow links, check live permissions and honor hardlink promotion");
 }
 static void empty_views(struct md_inode_store *s) {
     struct md_filesystem fs={.store=s}, copy={.store=s};
@@ -391,6 +490,7 @@ static void store_custody(const char *base) {
 void test_fs_anchor(const char *base) {
     store_custody(base);
     unsigned before=descriptors();
+    descriptor_metadata(base);
     char store[PATH_MAX],host[2][PATH_MAX],path[PATH_MAX],next[PATH_MAX];
     test_format(store,sizeof(store),"%s/anchor-store",base);
     for (unsigned i=0; i<2; ++i) {

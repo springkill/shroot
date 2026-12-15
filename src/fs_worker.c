@@ -323,8 +323,12 @@ static void *run(void *context) {
             (unsigned long long)stats.directory_check_misses);
         fprintf(stderr,"MD_STORE directoryPinHits=%llu\n",(unsigned long long)stats.directory_pin_hits);
         fprintf(stderr,"MD_STORE streamChecks=%llu\n",(unsigned long long)stats.stream_checks);
+        fprintf(stderr,"MD_STORE metadataChecks=%llu\n",(unsigned long long)stats.metadata_checks);
+        fprintf(stderr,"MD_STORE unchangedMetadata=%llu\n",(unsigned long long)stats.unchanged_metadata);
+        fprintf(stderr,"MD_STORE nativeXattrReads=%llu\n",(unsigned long long)stats.native_xattr_reads);
         fprintf(stderr,"MD_STORE nativeSearchHits=%llu\n",(unsigned long long)stats.native_search_hits);
         fprintf(stderr,"MD_STORE nativeStartHits=%llu\n",(unsigned long long)stats.native_start_hits);
+        fprintf(stderr,"MD_STORE nativePathHits=%llu\n",(unsigned long long)stats.native_path_hits);
         fprintf(stderr,"MD_STORE birthParentHits=%llu\n",(unsigned long long)stats.birth_parent_hits);
         fprintf(stderr, "MD_STORE linkCountQueries=%llu membershipQueries=%llu\n",
             (unsigned long long)stats.link_count_queries, (unsigned long long)stats.membership_queries);

@@ -36,7 +36,8 @@ int md_inode_capability(struct md_inode_store *s, const struct md_fs_request *re
     sqlite3_stmt *q = NULL;
     int present = 0, size = 0;
     if (!r && node.native) {
-        ssize_t n=mdi_leaf_attribute(s,&node,1,!write ? data : NULL,!write ? capacity : 0);
+        ssize_t n=!write && mdi_observed_plain(s,&node) ? -ENODATA
+            : mdi_leaf_attribute(s,&node,1,!write ? data : NULL,!write ? capacity : 0);
         if (n>=0) { present=1; size=(int)n; if (!write && (!data || capacity<(size_t)n)) r=-ERANGE; }
         else if (n!=-ENODATA) r=(int)n;
     } else if (!r) {

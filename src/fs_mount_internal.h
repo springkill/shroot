@@ -191,6 +191,21 @@ struct md_fs_anchor {
     /* A provider-only leaf pins its real parent, never an inert carrier. */
     char *child;
 };
+/* These operations can consume a distinct, captured OFD on the same base
+ * inode. Keep its real flags and cursor. Neither a device endpoint nor a
+ * provider's parent pin identifies the data descriptor this way. */
+static inline int md_view_observable_fd(const struct md_fs_request *q,const struct md_fs_anchor *p) {
+    if (p->endpoint.inode || p->child || p->tmpfile_lease>=0 || (q->path[0] && *q->path[0])) return 0;
+    if (q->operation==MD_FS_GETDENTS) return p->kind==S_IFDIR;
+    if (p->kind!=S_IFREG && p->kind!=S_IFDIR) return 0;
+    switch (q->operation) {
+    case MD_FS_CHMOD: case MD_FS_CHOWN: case MD_FS_UTIMENS:
+    case MD_FS_FXATTR: case MD_FS_XATTR_OBJECT:
+    case MD_FS_GETACL: case MD_FS_SETACL: case MD_FS_REMOVEACL:
+    case MD_FS_GETCAP: case MD_FS_SETCAP: case MD_FS_REMOVECAP: return 1;
+    default: return 0;
+    }
+}
 static inline int md_view_same(const struct stat *a,const struct stat *b) {
     return a->st_dev==b->st_dev && a->st_ino==b->st_ino;
 }

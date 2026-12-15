@@ -677,7 +677,7 @@ static void native(struct md_filesystem *fs, const struct md_fs_request *q,
     if (r) out->error = r;
 }
 static int local_inode_view(struct md_filesystem *fs,const struct md_fs_request *q,
-        struct mdi_directory_stream *stream) {
+        struct mdi_fd_observation *observed) {
     /* Temporary-file support belongs to the selected filesystem. The inode
      * provider cannot reject it before the path crosses a native mount. */
     if (q->operation==MD_FS_OPEN && !(q->flags&O_PATH) && (q->flags&MD_O_TMPFILE_BIT)) return 0;
@@ -694,12 +694,12 @@ static int local_inode_view(struct md_filesystem *fs,const struct md_fs_request 
         const struct md_fs_anchor *p=q->origin[i];
         if (!p || (q->path[i] && *q->path[i]
                 && (q->directory[i]==MD_INODE_ROOT || q->path[i][0]=='/'))) continue;
-        int capture=!i && q->operation==MD_FS_GETDENTS && q->directory[i]!=p->fd
-            && p->kind==S_IFDIR && !p->endpoint.inode && mdi_window_retained(fs->store);
-        int error=capture ? md_view_anchor_observe(fs,q->directory[i],p,&stream->physical)
+        int capture=!i && q->directory[i]!=p->fd && md_view_observable_fd(q,p)
+            && mdi_window_retained(fs->store);
+        int error=capture ? md_view_anchor_observe(fs,q->directory[i],p,&observed->physical)
             : md_view_anchor_check(fs,q->directory[i],p);
         if (error) return error;
-        if (capture) stream->fd=q->directory[i];
+        if (capture) observed->fd=q->directory[i];
     }
     return 1;
 }
@@ -850,18 +850,18 @@ static void mounts_execute(struct md_filesystem *fs, const struct md_fs_request 
     }
     /* A same-view inode origin does not introduce a mount crossing. Let the
      * inode engine perform its one authoritative walk after origin validation. */
-    struct mdi_directory_stream stream={.fd=-1};
-    int local=fd_link ? 0 : local_inode_view(fs,q,&stream);
+    struct mdi_fd_observation observed={.fd=-1};
+    int local=fd_link ? 0 : local_inode_view(fs,q,&observed);
     if (local) {
         if (local<0) { out->error=local; return; }
         struct mdi_mount_boundary guard={.context=fs->mounts,.contains=base_mount_contains,
             .filter=md_view_mount_children(fs->mounts,fs->mounts ? &fs->mounts->base : NULL)};
         struct mdi_mount_boundary *previous=fs->store->mount_boundary;
         fs->store->mount_boundary=guard.filter ? &guard : NULL;
-        const struct mdi_directory_stream *prior=fs->store->directory_stream;
-        fs->store->directory_stream=stream.fd>=0 ? &stream : NULL;
+        const struct mdi_fd_observation *prior=fs->store->fd_observation;
+        fs->store->fd_observation=observed.fd>=0 ? &observed : NULL;
         md_fs_inode_execute(fs,q,out,output);
-        fs->store->directory_stream=prior;
+        fs->store->fd_observation=prior;
         fs->store->mount_boundary=previous;
         /* The inode transaction rejected the crossing before any mutation.
          * Readonly admission can precede its walk; a child mount may still be
@@ -871,6 +871,9 @@ static void mounts_execute(struct md_filesystem *fs, const struct md_fs_request 
                 && !(out->error==-EROFS && guard.filter))) return;
         *out=(struct md_fs_result){.fd=-1};
     }
+    /* Path xattr reads probe the local inode view only. The xattr owner
+     * performs the full (possibly asynchronous) provider open on a miss. */
+    if (q->operation==MD_FS_XATTR) { out->error=-EXDEV; return; }
     int pause_error=md_inode_operation_window_pause(fs->store);
     if (pause_error) { out->error=pause_error; return; }
     if (fd_link) goto paths;

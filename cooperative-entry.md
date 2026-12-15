@@ -951,10 +951,11 @@ regular IO additionally requires a known regular-file kind. A dup3 destination
 must also have an unambiguous selector observation.
 
 Close and duplication start at the task owner unless the resident caller saw the
-filesystem worker issue the source FD or holds its native lease. A word of recent
-worker-issued slots only selects the destination. Inherited FDs, reuse, or a
-different range of numbers need no synchronization of hints: both owners validate
-the live slot before acting. No periodic worker probe is needed.
+filesystem worker issue the source FD or holds its native lease. Sixteen
+tagged groups of 64 recent worker-issued slots select the destination.
+Colliding ranges replace a group on insertion. Clearing an older slot cannot
+evict its replacement. Inheritance, reuse and collisions require no hint
+synchronization. Both owners validate the live slot before acting.
 
 Descriptor-slot authority is narrower than open-file-description authority.
 A confirmed virtual object's slot can supply `F_GETFD` and an unchanged
@@ -1227,8 +1228,11 @@ Native attributes and policy are never cached by the window. COW and promotion
 may therefore complete without discarding the gate or replaying preparation.
 Explicit nested read scopes retain their stricter no-write contract and the
 internal pre-effect `MD_OPEN_NEEDS_WRITE` result.
-Directory reads retain their exact OFD and cursor turn; a captured descriptor
-must match the directory anchor before joining the same store window.
+Directory reads retain their exact OFD and cursor turn. For directory reads
+and eligible FD metadata operations, a distinct captured descriptor must
+match the base anchor before joining the store window. The operation checks
+its identity again under the gate. Provider children, device endpoints and
+temporary-file leases cannot use this shortcut.
 An interrupted preflight is not an executed operation: the original
 signal/restart owner retains EINTR/SA_RESTART semantics instead of a saved
 cancellation errno. Ready resource waiters use the same window admission as

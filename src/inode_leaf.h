@@ -39,6 +39,7 @@ void mdi_leaf_admit(struct md_inode_store *);
 int mdi_leaf_create(struct md_inode_store *,const struct mdi_node *,const char *,int flags,mode_t);
 void mdi_leaf_opened(struct md_inode_store *,const struct mdi_node *,const char *backing,dev_t,ino_t);
 void mdi_leaf_displaced(struct md_inode_store *);
+void mdi_leaf_unlinked(struct md_inode_store *,const struct mdi_node *);
 int mdi_leaf_mknod(struct md_inode_store *,const struct mdi_node *,const char *,mode_t);
 int mdi_leaf_prepare_birth(struct md_inode_store *,const struct mdi_node *,const char *,
         int flags,mode_t,struct md_inode_birth **,struct stat *);

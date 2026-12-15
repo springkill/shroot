@@ -116,6 +116,13 @@ static void execute(struct md_filesystem *fs, const struct md_fs_request *q,
         int flags=fcntl(fd,F_GETFL);
         if (flags<0 || (flags&O_PATH)) { out->error=flags<0 ? -errno : -EBADF; return; }
     } else if (path) {
+        /* A plain, local name can be inspected during its authoritative walk.
+         * Only a declined read continues into the provider's open sequence. */
+        if ((q->mode==MD_FS_XATTR_GET || q->mode==MD_FS_XATTR_LIST)
+                && mdi_window_retained(fs->store) && (origin || *q->path[0]=='/')) {
+            md_fs_view_execute(fs,q,out,output);
+            if (out->error!=-EXDEV && out->error!=-EREMOTE) return;
+        }
         struct md_fs_request open=open_request(q);
         struct md_fs_output capture=output ? *output : (struct md_fs_output){0};
         capture.native_open_plan=!!fs->mounts;
