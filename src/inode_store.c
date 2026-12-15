@@ -446,8 +446,9 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
 int md_inode_link(struct md_inode_store *s, int sourcefd, const char *source,
         int targetfd, const char *target, int flags) {
     if (flags & ~AT_SYMLINK_FOLLOW) return -EINVAL;
-    int r = mdi_begin(s, 1);
+    int r = mdi_begin(s, 0);
     if (r) return r;
+    if (mdi_readonly(s)) return mdi_finish(s,-EROFS);
     struct mdi_location a, b;
     for (unsigned promoted=0;;++promoted) {
         r = mdi_walk(s, sourcefd, source, flags & AT_SYMLINK_FOLLOW ? MDI_FOLLOW : MDI_NOFOLLOW, 0, &a);
@@ -467,6 +468,9 @@ int md_inode_link(struct md_inode_store *s, int sourcefd, const char *source,
         if (r) break;
     }
     if (!r) r=mdi_leaf_promote(s,&a.node);
+    /* Durable promotion owns its own transactions under this gate. Start the
+     * namespace transaction only when the hardlink can actually be added. */
+    if (!r) r=mdi_write(s);
     if (!r) r = mdi_add_name(s, b.parent.id, b.name, a.node.id);
     if (!r) r = mdi_event(s, b.parent.id, &a.node, b.name, IN_CREATE, NULL);
     if (!r) r = mdi_event(s, NULL, &a.node, NULL, IN_ATTRIB, NULL);

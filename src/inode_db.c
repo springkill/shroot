@@ -120,11 +120,15 @@ static int transaction(struct md_inode_store *s, enum mdi_query slot) {
     md_cost_end(cost, begin);
     return r;
 }
-static int watch_writes(struct md_inode_store *s) {
+int mdi_watch_active(struct md_inode_store *s) {
     if (!flock(s->watch_presence,LOCK_EX|LOCK_NB))
         return flock(s->watch_presence,LOCK_UN) ? -errno : 0;
-    if (errno!=EWOULDBLOCK) return -errno;
-    s->recording=1; return 0;
+    return errno==EWOULDBLOCK ? 1 : -errno;
+}
+static int watch_writes(struct md_inode_store *s) {
+    int active=mdi_watch_active(s);
+    if (active<0) return active;
+    s->recording=active; return 0;
 }
 int mdi_write(struct md_inode_store *s) {
     if (mdi_readonly(s)) return -EROFS;
@@ -350,6 +354,8 @@ int mdi_query_acquire(struct md_inode_store *s, enum mdi_query slot, sqlite3_stm
             "WHERE n.parent=?1 AND n.name=?2 AND n.object=?3",
         [MDI_DENTRY_PATH] = "SELECT parent,name,cookie IS NULL FROM dentry_paths WHERE id=?1 AND object=?2",
         [MDI_DENTRY_BIRTH] = "SELECT parent,name,cookie IS NULL FROM dentry_paths WHERE object=?2 ORDER BY id LIMIT 1",
+        [MDI_DENTRY_MOVE] = "UPDATE OR REPLACE dentry_paths SET parent=?1,name=?2,"
+            "cookie=(SELECT cookie FROM names WHERE parent=?1 AND name=?2) WHERE id=?3",
         [MDI_ACL] = "SELECT value FROM inode_acls WHERE object=?1 AND type=?2",
         [MDI_OVERLAY_LINK] = "SELECT upper,lower FROM overlay_links WHERE object=?1",
         [MDI_OVERLAY_NATIVE_NAME] = "SELECT 1 FROM overlay_links l JOIN objects u ON u.object=l.upper "
@@ -367,6 +373,17 @@ int mdi_query_acquire(struct md_inode_store *s, enum mdi_query slot, sqlite3_stm
         [MDI_EMPTY] = "SELECT NOT EXISTS(SELECT 1 FROM names WHERE parent=?1)",
         [MDI_CREATE_OBJECT] = "INSERT INTO objects(object,kind,device,inode,parent,backing,logical_inode,logical_device,mode,uid,gid,scope) "
             "VALUES(?1,?2,?3,?4,?5,?1,?4,?3,?6,?7,?8,?9)",
+        [MDI_PUBLICATION_ADD] = "INSERT INTO native_publication VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8)",
+        [MDI_PUBLICATION_CLEAR] = "DELETE FROM native_publication WHERE slot=1",
+        [MDI_PUBLICATION_PARENTS] = "SELECT object,scope FROM objects WHERE backing=?1 AND source=0 "
+            "AND kind=16384 AND object!=?2",
+        [MDI_PUBLICATION_ALIAS] = "INSERT INTO objects(object,kind,device,inode,backing,logical_inode,logical_device,mode,uid,gid,scope) "
+            "SELECT ?1,kind,device,inode,backing,logical_inode,logical_device,mode,uid,gid,?2 FROM objects WHERE object=?3",
+        [MDI_PUBLICATION_LINKS] = "INSERT INTO overlay_links(object,upper,lower) "
+            "SELECT v.object,u.object,0 FROM overlay_links l "
+            "JOIN names v ON v.parent=l.object JOIN names u ON u.parent=l.upper AND u.name=v.name "
+            "JOIN objects o ON o.object=v.object WHERE o.backing=?1 AND v.name=?2 "
+            "ON CONFLICT(object) DO UPDATE SET upper=excluded.upper",
         [MDI_METADATA] = "UPDATE objects SET uid=?1,gid=?2,mode=?3 WHERE object=?4 "
             "AND (uid!=?1 OR gid!=?2 OR mode!=?3)",
         [MDI_RESERVE_FIRST] = "SELECT backing FROM allocation_reserve WHERE kind=?1 ORDER BY backing LIMIT 1",
@@ -620,7 +637,7 @@ int mdi_parent_writable(struct md_inode_store *s, const struct mdi_node *node) {
     if (!r && !node->attached) r = -ENOENT;
     return r;
 }
-int mdi_register_object(struct md_inode_store *s,const char *id,mode_t kind,int mode,
+int mdi_register_object(struct md_inode_store *s,const char *scope,const char *id,mode_t kind,int mode,
         uint32_t uid,uint32_t gid,const struct stat *st,const char *parent,struct mdi_node *node) {
     sqlite3_stmt *q=NULL;
     int r=mdi_query_acquire(s,MDI_CREATE_OBJECT,&q);
@@ -632,7 +649,7 @@ int mdi_register_object(struct md_inode_store *s,const char *id,mode_t kind,int 
     if (!r) r=mdi_sql_error(sqlite3_bind_int(q,6,mode));
     if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,7,uid));
     if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,8,gid));
-    if (!r) r=mdi_bind_id(q,9,s->lifetime->scope);
+    if (!r) r=mdi_bind_id(q,9,scope);
     if (!r) r=mdi_sql_error(mdi_step(s,q));
     r=mdi_query_release(q,r);
     return r ? r : mdi_node(s,id,node);
@@ -719,7 +736,7 @@ static int make_object(struct md_inode_store *s, char id[33], mode_t kind, mode_
     if (!r && *fd >= 0 && !(flags&O_PATH)) r = mdi_sync(s,*fd);
     if (!r && !reserved) r = mdi_sync(s,s->objects);
     if (!r) r = checkpoint(s, MD_OBJECT_SYNCED);
-    if (!r) r=mdi_register_object(s,id,kind,s->identity || kind==S_IFIFO || kind==S_IFCHR
+    if (!r) r=mdi_register_object(s,s->lifetime->scope,id,kind,s->identity || kind==S_IFIFO || kind==S_IFCHR
         || kind==S_IFBLK ? (int)(mode&07777) : -1,uid,gid,&st,parent,node);
     if (!r && reserved && kind==S_IFLNK) {
         sqlite3_stmt *q=NULL;

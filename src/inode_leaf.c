@@ -239,7 +239,7 @@ static int catalogue_birth(struct md_inode_birth **owner) {
     if (!r) r=(int)md_host_rename(s->objects,birth->stage,s->objects,id,RENAME_NOREPLACE);
     if (!r) strcpy(birth->stage,id);
     struct mdi_node node;
-    if (!r) r=mdi_register_object(s,id,S_IFREG,st.st_mode&07777,st.st_uid,st.st_gid,&st,NULL,&node);
+    if (!r) r=mdi_register_object(s,s->lifetime->scope,id,S_IFREG,st.st_mode&07777,st.st_uid,st.st_gid,&st,NULL,&node);
     if (!r) r=mdi_leaf_import_attributes(s,&node,pin);
     if (!r) r=mdi_add_name(s,birth->parent,birth->name,id);
     if (!r) r=mdi_event(s,birth->parent,&node,birth->name,IN_CREATE,NULL);

@@ -452,11 +452,13 @@ mappings, locks and data. The caller borrows the existing store gate and must
 have one unchanged operation snapshot. The owner syncs the native body and
 parent, commits an intent with FULL WAL synchronization, moves the body with
 `RENAME_NOREPLACE`, syncs both directories, then publishes its object/name rows
-and removes the intent in one FULL transaction. It resumes the original
-operation snapshot without releasing the gate. Ownership and mode are read from
-the validated leaf by the metadata owner, not supplied by its caller.
-Promotion changes representation,
-not the guest namespace: the enclosing operation owns its logical events.
+and removes the intent in one FULL transaction. The connection reuses prepared
+statements for the intent, object and view projections. Each use binds the
+current identity and releases its cursor before commit. Recovery derives the
+object scope from the saved parent, even when another view opens the store.
+The metadata owner reads ownership and mode from the validated leaf.
+The gate stays held as the original operation resumes and supplies its own
+logical events.
 Guest mount/superblock read-only policy is separate from sealed-store admission.
 Exec and watch registration can publish a leaf in a writable backing store even
 through a read-only guest view. Ordinary mutations still reject that view with
@@ -471,6 +473,9 @@ scope-qualified identity. No second journal or storage revision is needed.
 
 Hardlinks, mixed native/catalogue rename, pathname-based execution and attached
 file-watch registration promote before consuming catalogue identity.
+Link and rename validate the operands and promote under the store gate before
+opening the namespace write transaction. A rejected link on a read-only view
+or to an existing name leaves the native source in place.
 `O_PATH|O_NOFOLLOW` delivery reuses an existing stable catalogue source when
 available. Without an application seccomp filter, native leaves retain exact-FD
 transfer: opening a metadata handle neither exports a mutable pathname nor
@@ -613,8 +618,10 @@ share this model. The native backing remains caller-owned, without kernel set-ID
 Trusted offline operations without a credential context use native authority.
 
 Managed opens capture a stable `dentry_paths` identity in their descriptor
-anchor. Rename moves that identity, including exchanges; unlink retains a
-tombstone until the inode is collected. Descriptor readlink follows parent
+anchor. Rename assigns the new unique directory cookie to the retained entry.
+This replaces the provisional row created for that cookie, including on each
+side of an exchange. Unlink leaves a tombstone with a NULL cookie until the
+inode is collected. Descriptor readlink follows parent
 renames and marks the selected name deleted even if another hardlink survives.
 Reopening, fork/exec and descriptor transfer retain the same origin. Native
 leaves need no catalogue entry until promotion; their original name then becomes
