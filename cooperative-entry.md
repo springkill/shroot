@@ -1032,13 +1032,17 @@ The owned sequence is:
 
 1. Prepare a hidden backing and O_PATH pin with the live guest identity, umask
    and parent policy. Native births are staged in the store's untracked births
-   directory; catalogue births in the backing root. No name or CREATE event is visible, and no database
-   snapshot is held across the caller's effect.
+   directory and catalogue births in the backing root. One observation of the
+   pin supplies the backing identity for both the open plan and publication.
+   No name or CREATE event is visible, and no database snapshot is held across
+   the caller's effect.
 2. The caller opens that pinned object in its own file table. `EMFILE` precedes
    publication. The prepared FD-origin update includes provisional custody,
    including the application's actual CLOEXEC flag.
 3. Revalidate the parent, mount/storage write policy and destination, then
-   publish with `RENAME_NOREPLACE`. Only this commit makes the FD returnable.
+   publish with `RENAME_NOREPLACE`. A native parent has only physical names,
+   so that rename also checks occupancy. Catalogue parents require a separate
+   catalogue check. Only this commit makes the FD returnable.
    The watch owner translates the hidden move to CREATE/OPEN exactly once.
 
 Ordinary implicit-metadata births use `mknodat(S_IFREG)` followed by an O_PATH

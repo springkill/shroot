@@ -321,12 +321,11 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
         if (native_plan && !birth) return mdi_finish(s,-EXDEV);
         r=birth_permission(s,&loc,flags);
         if (native_plan) {
+            struct stat st;
             if (!r) {
-                fd=mdi_leaf_prepare_birth(s,&loc.parent,loc.name,flags,mode,birth);
+                fd=mdi_leaf_prepare_birth(s,&loc.parent,loc.name,flags,mode,birth,&st);
                 r=fd<0 ? (fd==-EOPNOTSUPP ? -EXDEV : fd) : 0;
             }
-            struct stat st;
-            if (!r && fstat(fd,&st)) r=-errno;
             r=mdi_finish(s,r);
             if (r) {
                 if (fd>=0) close(fd);
@@ -416,6 +415,8 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
     }
     uint64_t dentry=0;
     if (!r) r=mdi_dentry_capture(s,&loc,&dentry);
+    if (!r && loc.node.native && !loc.special)
+        mdi_leaf_opened(s,&loc.parent,loc.node.backing,loc.node.device,loc.node.inode);
     if (!r && (flags&O_DSYNC) && (!plan || s->write_transaction)) s->sync_requested=1;
     r = mdi_finish(s, r);
     if (r) { if (fd >= 0) close(fd); return r; }
@@ -487,6 +488,7 @@ int md_inode_unlink(struct md_inode_store *s, int dirfd, const char *path, int f
     if (!r) r=mdi_super_preserve_writer(s,&loc.node);
     if (!r && loc.node.native) {
         int directory=mdi_directory_pin(s,&loc.parent);
+        mdi_leaf_displaced(s);
         r=unlinkat(directory<0 ? s->objects : directory,
             directory<0 ? loc.node.backing : loc.name,loc.node.kind==S_IFDIR ? AT_REMOVEDIR : 0) ? -errno : 0;
         return mdi_finish(s,r);
@@ -522,6 +524,7 @@ static int native_rename(struct md_inode_store *s,const struct mdi_location *a,
         if (r) return r;
     }
     int from_directory=mdi_directory_pin(s,&a->parent),to_directory=mdi_directory_pin(s,&b->parent);
+    mdi_leaf_displaced(s);
     return (int)md_host_rename(from_directory<0 ? s->objects : from_directory,from_directory<0 ? source : a->name,
         to_directory<0 ? s->objects : to_directory,to_directory<0 ? target : b->name,flags);
 }

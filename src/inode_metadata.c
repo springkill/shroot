@@ -39,10 +39,9 @@ static void permission_project(const struct mdi_node *node,struct stat *st) {
         .st_nlink=node->links,.st_dev=node->logical_device,.st_ino=node->logical_inode};
 }
 int mdi_permission_stat(struct md_inode_store *s,const struct mdi_node *node,struct stat *st) {
-    /* A native directory's permissions are its physical attributes, which
-     * only a gate holder changes. A node observed by this same operation under
-     * the gate is still current; an older node takes a new observation. */
-    if (s->locked && node->native && node->kind==S_IFDIR && node->mode>=0
+    /* The current operation observed the physical mode and projected owner
+     * under the store gate. Permission checks need neither size nor times. */
+    if (s->locked && node->native && node->mode>=0
             && node->observed && node->observed==s->operation_serial) {
         permission_project(node,st);
         return 0;
@@ -173,7 +172,7 @@ int mdi_setattr_permission(struct md_inode_store *s, const struct mdi_node *node
         const struct md_fs_request *q, const struct md_identity *ids) {
     if (!ids) return 0;
     struct stat st;
-    int r=mdi_stat(s,node,&st);
+    int r=mdi_permission_stat(s,node,&st);
     if (r) return r;
     int owner=ids->uid.fs==st.st_uid;
     int owner_cap=md_identity_file_capable(ids,st.st_uid,st.st_gid,CAP_FOWNER);
@@ -262,7 +261,9 @@ int md_inode_metadata(struct md_inode_store *s, const struct md_fs_request *q) {
         r = mdi_walk(s, q->directory[0], q->path[0], q->flags & AT_SYMLINK_NOFOLLOW ? MDI_NOFOLLOW : MDI_FOLLOW, 0, &loc);
         if (!r) node = loc.node;
     } else r = mdi_fd(s, q->directory[0], &node);
-    if (!r) r = mdi_stat(s, &node, &st);
+    /* Only the owner and mode feed the change below. User-visible stat
+     * continues to obtain the full set of live data attributes. */
+    if (!r) r = mdi_permission_stat(s, &node, &st);
     if (!r && q->operation == MD_FS_ACCESS)
         return mdi_finish(s, mdi_permission(s, &node, (int)q->mode, !(q->flags & MD_AT_EACCESS)));
     const struct md_identity *ids = s->identity;

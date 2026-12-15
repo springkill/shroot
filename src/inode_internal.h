@@ -175,6 +175,8 @@ struct mdi_node {
      * in that observation. */
     uint64_t observed;
     uint32_t inherited_uid, inherited_gid;
+    /* Logical inode of a native parent observed during this walk, for '..'. */
+    ino_t native_parent_inode;
 };
 struct mdi_location {
     struct mdi_node node, parent;

@@ -59,6 +59,17 @@ static int directory(struct md_inode_store *s, int fd, struct mdi_node *node, in
     int r = require_attached ? mdi_fd_membership(s, fd, node, &attached) : mdi_fd(s, fd, node);
     return r ? r : node->kind != S_IFDIR ? -ENOTDIR : attached ? 0 : -ENOENT;
 }
+static int directory_reader(struct md_inode_store *s,const struct mdi_node *node) {
+    /* Native directories have owner search on the physical backing even
+     * when guest permissions differ. Open a private cursor on the exact
+     * retained directory; never advance the caller's OFD during preparation. */
+    if (node->native && node->descriptor) {
+        int fd=openat(node->descriptor-1,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+        if (fd>=0) return fd;
+        if (errno!=EACCES && errno!=EPERM) return -errno;
+    }
+    return mdi_backing_open(s,node,O_RDONLY|O_DIRECTORY);
+}
 static int native_entries(struct md_inode_store *s,const struct mdi_node *node,void *out,
         size_t capacity,size_t *used,int64_t start,int64_t *offset) {
     if (node->mode<0) return 0;
@@ -66,9 +77,9 @@ static int native_entries(struct md_inode_store *s,const struct mdi_node *node,v
     const char *owner=node->native ? node->anchor : node->id;
     int64_t position;
     int r=cookie(s,owner,start,0,&position);
-    int fd=r ? -1 : mdi_backing_open(s,node,O_RDONLY|O_DIRECTORY);
+    int fd=r ? -1 : directory_reader(s,node);
     if (!r && fd<0) r=fd;
-    if (!r) r=md_directory_seek_exact(fd,position);
+    if (!r && position) r=md_directory_seek_exact(fd,position);
     unsigned char buffer[16384] __attribute__((aligned(8)));
     while (!r) {
         ssize_t count=syscall(SYS_getdents64,fd,buffer,sizeof(buffer));
@@ -101,6 +112,9 @@ static int native_entries(struct md_inode_store *s,const struct mdi_node *node,v
                 if (capacity-*used<md_directory_record_size(1)) goto done;
             }
         }
+        /* A short batch is valid. Only probe again when all records were
+         * filtered, so an invisible batch cannot be mistaken for EOF. */
+        if (*used) break;
     }
 done:
     if (fd>=0) close(fd);
@@ -126,21 +140,15 @@ static ssize_t read_entries(struct md_inode_store *s, int fd, void *out, size_t 
     if (!r && (offset = lseek(fd, 0, SEEK_CUR)) < 0) r = -errno;
     size_t used = 0;
     while (!r && offset < 2) {
-        struct mdi_node entry = node;
         uint64_t inode = node.logical_inode;
-        /* A native parent's inode is its physical inode; no chain walk. */
-        const char *slash = node.native ? strrchr(node.backing,'/') : NULL;
-        if (offset==1 && slash && slash-node.backing>32) {
-            char parent[NAME_MAX+34];
-            memcpy(parent,node.backing,(size_t)(slash-node.backing)); parent[slash-node.backing]=0;
-            struct stat st;
-            if (fstatat(s->objects,parent,&st,AT_SYMLINK_NOFOLLOW)) r=-errno;
-            else inode=st.st_ino;
-        } else if (offset==1 && strcmp(node.id,mdi_root(s))) {
+        if (offset==1 && node.native && node.native_parent_inode)
+            inode=node.native_parent_inode;
+        else if (offset==1 && strcmp(node.id,mdi_root(s))) {
+            struct mdi_node entry;
             r=mdi_parent(s,&node,&entry);
+            if (r) break;
             inode=entry.logical_inode;
         }
-        if (r) break;
         size_t n = md_directory_record_write((char *)out + used, capacity-used, offset ? ".." : ".",
             offset ? 2 : 1, inode, offset+1, DT_DIR);
         if (!n) { if (!used) r = -EINVAL; break; }

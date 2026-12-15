@@ -397,6 +397,146 @@ static void births(const char *path) {
     md_inode_store_close(s);
     puts("PASS exclusive maintenance collects an orphaned staged birth");
 }
+/* A native directory has no catalogue children. First visits and the first
+ * fstat of a pinned file must not need speculative SQL. Promotion, including
+ * by another connection, must still win over these observations. */
+static void native_queries(const char *path) {
+    struct md_inode_store *s=open_store(path,1);
+    struct md_identity root=md_identity_new(0,0); s->identity=&root;
+    int top=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(top>=0);
+    assert(!md_inode_import_metadata(s,top,0,0,0755) && !close(top));
+    assert(!md_inode_mkdir(s,-1,"/tree",0755) && !md_inode_mkdir(s,-1,"/tree/sub",0755));
+    assert(native(s,"/tree/sub"));
+    struct stat st;
+    struct md_inode_statistics stats={0};
+    assert(!md_inode_operation_window_begin(s));
+    md_inode_measure(s,&stats);
+    assert(md_inode_stat(s,-1,"/tree/sub/missing",0,&st)==-ENOENT);
+    assert(!md_inode_mkdir(s,-1,"/tree/sub/new",0755));
+    int pin;
+    struct md_inode_birth *birth=birth_at(s,-1,"/tree/sub/new/f",&pin);
+    assert(!md_inode_birth_commit(&birth) && !birth);
+    assert(!md_inode_fstat(s,pin,&st) && st.st_nlink==1 && !s->objects_path);
+    ino_t ino=st.st_ino;
+    assert(!stats.step.calls && !stats.descriptor.calls);
+    md_inode_measure(s,NULL);
+    assert(!md_inode_operation_window_end(s));
+    struct md_inode_store *other=open_store(path,0); other->identity=&root;
+    int dir=md_inode_open(other,-1,"/tree/sub/new",O_RDONLY|O_DIRECTORY,0);
+    assert(dir>=0);
+    md_inode_measure(other,&stats);
+    assert(!md_inode_fstat(other,dir,&st) && S_ISDIR(st.st_mode));
+    int fd=md_inode_open(other,dir,"f",O_RDONLY,0); assert(fd>=0);
+    assert(!md_inode_fstat(other,fd,&st) && st.st_ino==ino && !stats.descriptor.calls);
+    md_inode_measure(other,NULL);
+    assert(!md_inode_link(other,dir,"f",dir,"alias",0));
+    assert(!md_inode_fstat(other,fd,&st) && st.st_nlink==2 && st.st_ino==ino);
+    assert(!md_inode_fstat(s,pin,&st) && st.st_nlink==2 && st.st_ino==ino);
+    assert(!md_inode_stat(s,dir,"alias",0,&st) && st.st_ino==ino);
+    assert(!close(fd) && !close(pin) && !close(dir));
+    md_inode_store_close(other);
+    audit(s);
+    md_inode_store_close(s);
+    puts("PASS native lookup, birth and descriptor SQL avoidance with local and remote hardlink promotion");
+}
+static void retained_open(const char *path) {
+    struct md_inode_store *s=open_store(path,1);
+    struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000);
+    s->identity=&root;
+    int top=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(top>=0);
+    assert(!md_inode_import_metadata(s,top,0,0,0755) && !close(top));
+    assert(!md_inode_mkdir(s,-1,"/a",0755) && !md_inode_mkdir(s,-1,"/b",0755));
+    assert(!md_inode_mkdir(s,-1,"/a/sub",0755));
+    struct md_inode_store *peer=open_store(path,0); peer->identity=&root;
+    assert(!md_inode_operation_window_begin(s));
+    int dir=md_inode_open(s,-1,"/a/sub",O_RDONLY|O_DIRECTORY,0); assert(dir>=0);
+    int alias=dup(dir); assert(alias>=0 && !close(dir));
+    struct stat st;
+    /* Only the full descriptor path resolution initializes objects_path. */
+    assert(!md_inode_fstat(s,alias,&st) && S_ISDIR(st.st_mode) && !s->objects_path);
+    assert(!change_mode(s,alias,NULL,0700));
+    s->identity=&user;
+    assert(!md_inode_fstat(s,alias,&st) && (st.st_mode&07777)==0700);
+    assert(md_inode_stat(s,alias,"missing",0,&st)==-EACCES);
+    s->identity=&root;
+    char name[PATH_MAX];
+    assert(!md_inode_rename(s,-1,"/a",-1,"/b",RENAME_EXCHANGE));
+    assert(!md_inode_path(s,alias,name,sizeof(name)) && !strcmp(name,"/b/sub") && s->objects_path);
+    dir=md_inode_open(s,-1,"/b/sub",O_RDONLY|O_DIRECTORY,0); assert(dir>=0);
+    assert(!md_inode_operation_window_pause(s));
+    assert(!md_inode_rename(peer,-1,"/b",-1,"/c",0));
+    assert(!md_inode_path(s,dir,name,sizeof(name)) && !strcmp(name,"/c/sub"));
+    assert(!md_inode_operation_window_end(s));
+    assert(!md_inode_operation_window_begin(s));
+    assert(!md_inode_path(s,alias,name,sizeof(name)) && !strcmp(name,"/c/sub"));
+    assert(!md_inode_unlink(s,-1,"/c/sub",AT_REMOVEDIR));
+    assert(!md_inode_fstat(s,dir,&st) && !st.st_nlink && md_inode_path(s,dir,name,sizeof(name))==-ENOENT);
+    assert(!md_inode_operation_window_end(s));
+    assert(!close(dir) && !close(alias)); md_inode_store_close(peer);
+    audit(s); md_inode_store_close(s);
+    puts("PASS retained open follows live permissions, local exchange, peer rename after pause and removal");
+}
+static int reject_batch(void *context,const void *data,size_t size) {
+    int fd=*(int *)context;
+    assert(data && size>48 && lseek(fd,0,SEEK_CUR)==0);
+    return -EFAULT;
+}
+static void native_cursors(const char *path) {
+    struct md_inode_store *s=open_store(path,1);
+    struct md_identity root=md_identity_new(0,0); s->identity=&root;
+    int top=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(top>=0);
+    assert(!md_inode_import_metadata(s,top,0,0,0755) && !close(top));
+    assert(!md_inode_mkdir(s,-1,"/old",0755) && !md_inode_mkdir(s,-1,"/new",0755));
+    assert(!md_inode_mkdir(s,-1,"/old/d",0755));
+    int dir=md_inode_open(s,-1,"/old/d",O_RDONLY|O_DIRECTORY,0); assert(dir>=0);
+    int alias=dup(dir); assert(alias>=0);
+    int fd=md_inode_create(s,dir,"file",0644); assert(fd>=0 && !close(fd));
+    union { uint64_t align; char bytes[256]; } buf;
+    assert(md_inode_getdents_deliver(s,dir,buf.bytes,sizeof(buf.bytes),reject_batch,&alias)==-EFAULT);
+    assert(lseek(alias,0,SEEK_CUR)==0);
+    assert(md_inode_getdents(s,dir,buf.bytes,23)==-EINVAL && lseek(alias,0,SEEK_CUR)==0);
+    assert(md_inode_getdents(s,dir,buf.bytes,24)==24 && lseek(alias,0,SEEK_CUR)==1);
+    struct md_inode_store *peer=open_store(path,0); peer->identity=&root;
+    assert(!md_inode_rename(peer,-1,"/old/d",-1,"/new/d",0));
+    assert(native(peer,"/new/d"));
+    ino_t parent=attributes(peer,"/new",0).st_ino;
+    assert(parent!=attributes(peer,"/old",0).st_ino);
+    int64_t next=-1;
+    assert(md_inode_getdents_prepare(s,alias,buf.bytes,24,&next)==24 && next==2);
+    struct md_directory_entry entry;
+    assert(md_directory_record_read(buf.bytes,24,&entry)==2 && entry.inode==parent);
+    assert(lseek(dir,0,SEEK_CUR)==1);
+    assert(md_inode_getdents(s,dir,buf.bytes,24)==24 && lseek(alias,0,SEEK_CUR)==2);
+    ssize_t n=md_inode_getdents(peer,alias,buf.bytes,sizeof(buf.bytes));
+    assert(n>0 && md_directory_record_read(buf.bytes,(size_t)n,&entry)==4);
+    assert(entry.inode==attributes(s,"/new/d/file",0).st_ino);
+    assert(md_inode_getdents(s,dir,buf.bytes,sizeof(buf.bytes))==0);
+    assert(lseek(alias,0,SEEK_CUR)==entry.next);
+    assert(!md_inode_seekdir(s,alias,0,SEEK_SET) && lseek(dir,0,SEEK_CUR)==0);
+    /* A guest buffer larger than the private read may span several short
+     * batches. Resume through the other description of the same OFD. */
+    unsigned seen[96]={0},count=0,batches=0;
+    for (unsigned i=0;i<96;++i) {
+        char name[201]; test_format(name,sizeof(name),"%0200u",i);
+        fd=md_inode_create(s,dir,name,0644); assert(fd>=0 && !close(fd));
+    }
+    union { uint64_t align; char bytes[32768]; } large;
+    while ((n=md_inode_getdents(s,batches%2 ? alias : dir,large.bytes,sizeof(large.bytes)))>0) {
+        ++batches;
+        for (ssize_t at=0;at<n;at+=entry.size) {
+            size_t length=md_directory_record_read(large.bytes+at,(size_t)(n-at),&entry);
+            assert(length && ++count<=99);
+            if (length!=200) continue;
+            const char *name=large.bytes+at+offsetof(struct md_directory_entry,name);
+            unsigned long index=strtoul(name,NULL,10);
+            assert(index<96 && !seen[index]++);
+        }
+    }
+    assert(!n && count==99 && batches>=2);
+    for (unsigned i=0;i<96;++i) assert(seen[i]==1);
+    assert(!close(alias) && !close(dir)); md_inode_store_close(peer); md_inode_store_close(s);
+    puts("PASS native directory cursor: private preparation, rejected delivery, shared offsets and live parent after rename");
+}
 static void promotion(const char *path) {
     struct md_inode_store *s=open_store(path,1);
     struct md_identity root=md_identity_new(0,0); s->identity=&root;
@@ -513,6 +653,9 @@ int main(int argc,char **argv) {
     test_format(store,sizeof(store),"%s/ownership",argv[1]); ownership(store);
     test_format(store,sizeof(store),"%s/descriptors",argv[1]); descriptors(store);
     test_format(store,sizeof(store),"%s/births",argv[1]); births(store);
+    test_format(store,sizeof(store),"%s/queries",argv[1]); native_queries(store);
+    test_format(store,sizeof(store),"%s/retained",argv[1]); retained_open(store);
+    test_format(store,sizeof(store),"%s/cursors",argv[1]); native_cursors(store);
     test_format(store,sizeof(store),"%s/promotion",argv[1]); promotion(store);
     test_format(store,sizeof(store),"%s/limits",argv[1]); limits(store);
     return 0;
