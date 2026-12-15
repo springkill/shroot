@@ -248,6 +248,17 @@ int md_inode_import_metadata(struct md_inode_store *s, int fd, uint32_t uid, uin
     if (!r) r = mdi_metadata(s, &node, uid, gid, mode);
     return mdi_commit(s, r);
 }
+static int descriptor_times(struct md_inode_store *s,const struct mdi_node *node,const struct timespec times[2]) {
+    /* AT_EMPTY_PATH also accepts an O_PATH pin. Keep host denials intact
+     * and use the same descriptor on hosts without the flag. */
+    if (node->kind==S_IFREG) {
+        if (!utimensat(node->descriptor-1,"",times,AT_EMPTY_PATH)) return 0;
+        if (errno!=EINVAL && errno!=ENOSYS && errno!=EOPNOTSUPP) return -errno;
+    }
+    char path[64];
+    int r=mdi_backing_path(s,node,path,sizeof(path));
+    return r ? r : utimensat(AT_FDCWD,path,times,0) ? -errno : 0;
+}
 int md_inode_metadata(struct md_inode_store *s, const struct md_fs_request *q) {
     if (q->flags & ~(AT_SYMLINK_NOFOLLOW | MD_AT_EACCESS)) return -EINVAL;
     if (q->flags & MD_AT_EACCESS && q->operation != MD_FS_ACCESS) return -EINVAL;
@@ -320,10 +331,8 @@ int md_inode_metadata(struct md_inode_store *s, const struct md_fs_request *q) {
     } else if (!r && q->operation == MD_FS_CHOWN) {
         if (fchownat(dir, node.backing, q->attributes.uid, q->attributes.gid, AT_SYMLINK_NOFOLLOW)) r = -errno;
     } else if (!r && q->operation == MD_FS_UTIMENS) {
-        if (node.descriptor) {
-            char path[64]; r=mdi_backing_path(s,&node,path,sizeof(path));
-            if (!r && utimensat(AT_FDCWD,path,times,0)) r=-errno;
-        } else if (utimensat(dir, node.backing, times, AT_SYMLINK_NOFOLLOW)) r = -errno;
+        if (node.descriptor) r=descriptor_times(s,&node,times);
+        else if (utimensat(dir, node.backing, times, AT_SYMLINK_NOFOLLOW)) r = -errno;
     }
     if (!r && q->operation == MD_FS_CHOWN && !node.native) r = mdi_file_capability(s, &node, NULL, 0);
     if (!r && q->operation == MD_FS_CHMOD) r = mdi_acl_chmod(s,&node,mode);

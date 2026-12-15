@@ -212,8 +212,16 @@ static void root_context(struct md_inode_store *s) {
     assert(!md_task_registry_publish(fs.tasks,124,120,&ids,&resources));
     resources.fs=sibling;
     assert(!md_task_registry_publish(fs.tasks,125,120,&ids,&resources));
+    /* A read-only guest must still be able to select a native directory.
+     * Only its representation can change, never its identity or writability. */
+    int jail=md_inode_open(s,-1,"/jail",O_PATH|O_DIRECTORY,0); assert(jail>=0);
+    char original[33]; assert(!md_inode_object_id(s,jail,original));
+    assert(!md_inode_store_reconfigure(s,1));
     struct md_fs_result out=root_call(&fs,123,MD_FS_CHROOT,-1,"/jail",0,NULL,0);
     assert(!out.error && out.fd==-1);
+    out=root_call(&fs,123,MD_FS_OPEN,-1,"/value",O_WRONLY,NULL,0);
+    assert(out.error==-EROFS);
+    assert(!md_inode_store_reconfigure(s,0));
     for(pid_t task=123;task<=125;task++) {
         out=root_call(&fs,task,MD_FS_OPEN,-1,"/absolute",O_RDONLY,NULL,0);
         if(task==125) assert(out.error==-ENOENT);
@@ -222,6 +230,7 @@ static void root_context(struct md_inode_store *s) {
     struct md_task_snapshot snap;
     assert(md_task_registry_read(fs.tasks,123,119,&snap)==-EPERM);
     assert(!md_task_registry_read(fs.tasks,123,120,&snap) && snap.root.object[0]);
+    assert(!strcmp(snap.root.object,original));
     assert(snap.mounts==fs.mounts); md_task_snapshot_release(&snap);
     out=root_call(&fs,123,MD_FS_OPEN,-1,"/",O_RDONLY|O_DIRECTORY,NULL,0);
     assert(!out.error); int root=out.fd;
@@ -238,6 +247,15 @@ static void root_context(struct md_inode_store *s) {
     }
     assert(dots==2);
     assert(!md_inode_rename(s,-1,"/jail",-1,"/moved-jail",0));
+    struct md_inode_store *peer=NULL; assert(!md_inode_store_reconnect(s->lifetime,&peer));
+    struct md_fs_location captured;
+    struct md_filesystem other={.store=peer};
+    assert(!md_fs_root_capture(&other,jail,NULL,&captured) && !strcmp(captured.object,original));
+    assert(!md_fs_root_select(&other,&captured));
+    int value=md_inode_open(peer,-1,"/absolute",O_RDONLY,0);
+    char data[6];
+    assert(value>=0 && read(value,data,sizeof(data))==6 && !memcmp(data,"inside",6));
+    assert(!close(value) && !close(jail)); md_inode_store_close(peer);
     out=root_call(&fs,123,MD_FS_PATH,root,NULL,0,bytes,sizeof(bytes));
     assert(!out.error && !strcmp(bytes,"/"));
     out=root_call(&fs,124,MD_FS_OPEN,-1,"/sub/../../value",O_RDONLY,NULL,0);

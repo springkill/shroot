@@ -153,8 +153,10 @@ int md_inode_contains(struct md_inode_store *, int root, int object);
 int md_inode_realpath(struct md_inode_store *, int dirfd, const char *, char *, size_t);
 /* Unlinked native storage, outside the logical namespace and its metadata. */
 int md_inode_temporary(struct md_inode_store *);
-/* Stable store-local identity. Retained objects outlive names and open FDs. */
+/* A native identity alone need not have a catalogue row. Selecting a base
+ * root requires a directory that can be resolved later by ID alone. */
 int md_inode_object_id(struct md_inode_store *, int fd, char out[33]);
+int md_inode_root_id(struct md_inode_store *, int fd, char out[33]);
 int md_inode_open_object(struct md_inode_store *, const char *id, int flags);
 int md_inode_landlock_fd(struct md_inode_store *,int fd,int flags);
 /* Stable physical name of an already opened backing object. The store and its

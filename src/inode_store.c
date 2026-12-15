@@ -19,14 +19,24 @@ int md_inode_temporary(struct md_inode_store *s) {
     return (int)md_host_temporary(s->objects,".",0600);
 }
 
-int md_inode_object_id(struct md_inode_store *s, int fd, char out[33]) {
+static int object_id(struct md_inode_store *s,int fd,char out[33],int root) {
     if (!out) return -EFAULT;
     int r = mdi_begin(s, 0);
     if (r) return r;
     struct mdi_node node;
     r = mdi_fd(s, fd, &node);
+    /* Base roots are subsequently selected by ID alone, possibly from a
+     * different connection after a rename. Native IDs have no catalogue row. */
+    if (!r && root && node.kind!=S_IFDIR) r=-ENOTDIR;
+    if (!r && root && node.native) r=mdi_leaf_promote(s,&node);
     if (!r) memcpy(out, node.id, sizeof(node.id));
     return mdi_finish(s, r);
+}
+int md_inode_object_id(struct md_inode_store *s,int fd,char out[33]) {
+    return object_id(s,fd,out,0);
+}
+int md_inode_root_id(struct md_inode_store *s,int fd,char out[33]) {
+    return object_id(s,fd,out,1);
 }
 int md_inode_open_object(struct md_inode_store *s, const char *id, int flags) {
     if (!id) return -EFAULT;

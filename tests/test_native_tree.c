@@ -439,6 +439,48 @@ static void native_queries(const char *path) {
     md_inode_store_close(s);
     puts("PASS native lookup, birth and descriptor SQL avoidance with local and remote hardlink promotion");
 }
+static int planned(struct md_inode_store *s,const char *path,int flags) {
+    return md_inode_plan_open(s,-1,path,flags,0,0,&(struct md_open_completion){0},1,NULL);
+}
+static void link_pins(const char *path) {
+    struct md_inode_store *s=open_store(path,1);
+    struct md_identity root=md_identity_new(0,0); s->identity=&root;
+    int top=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(top>=0);
+    assert(!md_inode_import_metadata(s,top,0,0,0755));
+    int file=md_inode_open(s,-1,"/data",O_CREAT|O_EXCL|O_RDWR,0644);
+    assert(file>=0 && write(file,"x",1)==1 && !close(file));
+    assert(!md_inode_mkdir(s,-1,"/links",0755));
+    assert(!md_inode_symlink(s,"../data",-1,"/links/relative"));
+    assert(!md_inode_symlink(s,"/links/relative",-1,"/links/absolute"));
+    assert(!md_inode_symlink(s,"missing",-1,"/links/dangling"));
+    assert(!md_inode_symlink(s,"loop",-1,"/links/loop"));
+    for (int promoted=0;promoted<=1;++promoted) {
+        if (promoted) assert(!md_inode_link(s,-1,"/data",-1,"/alias",0));
+        assert(native(s,"/data")==!promoted && native(s,"/links/relative"));
+        struct stat target=physical(s,"/data"),st;
+        int pin=planned(s,"/links/absolute",O_RDONLY);
+        assert(pin>=0 && !fstat(pin,&st) && st.st_dev==target.st_dev && st.st_ino==target.st_ino);
+        char c;
+        int fd=md_open_pinned(pin,O_RDONLY);
+        assert(fd>=0 && read(fd,&c,1)==1 && c=='x' && !close(fd) && !close(pin));
+    }
+    /* A chain ending in another native entry can return the right inode
+     * while leaking all the intermediate pins. Check after warming the store. */
+    unsigned before=names_in(AT_FDCWD,"/proc/self/fd");
+    for (int i=0;i<3;++i) {
+        int pin=planned(s,"/links/absolute",O_RDONLY);
+        assert(pin>=0 && !close(pin));
+        assert(planned(s,"/links/loop",O_RDONLY)==-ELOOP);
+        assert(planned(s,"/links/dangling",O_RDONLY)==-ENOENT);
+        assert(planned(s,"/links/relative",O_RDONLY|O_NOFOLLOW)==-ELOOP);
+    }
+    assert(names_in(AT_FDCWD,"/proc/self/fd")==before && !close(top));
+    int link=md_inode_open(s,-1,"/links/absolute",O_PATH|O_NOFOLLOW,0);
+    struct stat st;
+    assert(link>=0 && !fstat(link,&st) && S_ISLNK(st.st_mode) && !close(link));
+    audit(s); md_inode_store_close(s);
+    puts("PASS planned opens retain only the final native or catalogue target of a link chain");
+}
 static void retained_open(const char *path) {
     struct md_inode_store *s=open_store(path,1);
     struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000);
@@ -475,6 +517,42 @@ static void retained_open(const char *path) {
     assert(!close(dir) && !close(alias)); md_inode_store_close(peer);
     audit(s); md_inode_store_close(s);
     puts("PASS retained open follows live permissions, local exchange, peer rename after pause and removal");
+}
+static void retained_set(const char *path) {
+    struct md_inode_store *s=open_store(path,1);
+    struct md_identity root=md_identity_new(0,0); s->identity=&root;
+    int top=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(top>=0);
+    assert(!md_inode_import_metadata(s,top,0,0,0755) && !close(top));
+    assert(!md_inode_mkdir(s,-1,"/a",0755));
+    enum { COUNT=80 };
+    int fd[COUNT]; ino_t ino[COUNT]; char name[PATH_MAX],actual[PATH_MAX];
+    struct stat st;
+    assert(!md_inode_operation_window_begin(s));
+    for (unsigned i=0;i<COUNT;++i) {
+        test_format(name,sizeof(name),"/a/file%u",i);
+        int created=md_inode_create(s,-1,name,0644); assert(created>=0 && !close(created));
+        fd[i]=md_inode_open(s,-1,name,O_RDONLY,0);
+        assert(fd[i]>=0 && !md_inode_fstat(s,fd[i],&st));
+        ino[i]=st.st_ino;
+    }
+    /* More live objects than slots, then replacement of an FD number. */
+    for (unsigned i=0;i<COUNT;++i) {
+        test_format(name,sizeof(name),"/a/file%u",i);
+        assert(!md_inode_path(s,fd[i],actual,sizeof(actual)) && !strcmp(name,actual));
+        assert(!md_inode_fstat(s,fd[i],&st) && st.st_ino==ino[i]);
+    }
+    assert(dup2(fd[0],fd[1])==fd[1]);
+    assert(!md_inode_fstat(s,fd[1],&st) && st.st_ino==ino[0]);
+    assert(!md_inode_rename(s,-1,"/a",-1,"/b",0));
+    assert(!md_inode_path(s,fd[1],actual,sizeof(actual)) && !strcmp(actual,"/b/file0"));
+    assert(!md_inode_unlink(s,-1,"/b/file0",0));
+    assert(!md_inode_fstat(s,fd[0],&st) && !st.st_nlink && st.st_ino==ino[0]);
+    assert(!md_inode_link(s,-1,"/b/file2",-1,"/alias",0));
+    assert(!md_inode_fstat(s,fd[2],&st) && st.st_nlink==2 && st.st_ino==ino[2]);
+    for (unsigned i=0;i<COUNT;++i) assert(!close(fd[i]));
+    assert(!md_inode_operation_window_end(s));
+    audit(s); md_inode_store_close(s);
+    puts("PASS retained descriptor paths survive eviction, FD reuse, ancestor rename, unlink and promotion");
 }
 static int reject_batch(void *context,const void *data,size_t size) {
     int fd=*(int *)context;
@@ -654,7 +732,9 @@ int main(int argc,char **argv) {
     test_format(store,sizeof(store),"%s/descriptors",argv[1]); descriptors(store);
     test_format(store,sizeof(store),"%s/births",argv[1]); births(store);
     test_format(store,sizeof(store),"%s/queries",argv[1]); native_queries(store);
+    test_format(store,sizeof(store),"%s/links",argv[1]); link_pins(store);
     test_format(store,sizeof(store),"%s/retained",argv[1]); retained_open(store);
+    test_format(store,sizeof(store),"%s/set",argv[1]); retained_set(store);
     test_format(store,sizeof(store),"%s/cursors",argv[1]); native_cursors(store);
     test_format(store,sizeof(store),"%s/promotion",argv[1]); promotion(store);
     test_format(store,sizeof(store),"%s/limits",argv[1]); limits(store);
