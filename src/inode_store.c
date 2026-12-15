@@ -86,6 +86,7 @@ static int create_node(struct md_inode_store *s, int dirfd, const char *path,
     if (!r && !pin && (kind==S_IFDIR || kind==S_IFLNK)) {
         int result=kind==S_IFDIR ? mdi_leaf_mkdir(s,&loc.parent,loc.name,mode)
             : mdi_leaf_symlink(s,&loc.parent,loc.name,target);
+        if (!result && kind==S_IFDIR) mdi_native_search_reset(s);
         if (result!=-EOPNOTSUPP) return mdi_finish(s,result);
     }
     /* A catalogue entry needs a catalogue parent. */
@@ -502,6 +503,7 @@ int md_inode_unlink(struct md_inode_store *s, int dirfd, const char *path, int f
     if (!r) r=mdi_super_preserve_writer(s,&loc.node);
     if (!r && loc.node.native) {
         int directory=mdi_directory_pin(s,&loc.parent);
+        if (loc.node.kind==S_IFDIR) mdi_native_search_reset(s);
         mdi_leaf_displaced(s);
         r=unlinkat(directory<0 ? s->objects : directory,
             directory<0 ? loc.node.backing : loc.name,loc.node.kind==S_IFDIR ? AT_REMOVEDIR : 0) ? -errno : 0;
@@ -538,6 +540,7 @@ static int native_rename(struct md_inode_store *s,const struct mdi_location *a,
         if (r) return r;
     }
     int from_directory=mdi_directory_pin(s,&a->parent),to_directory=mdi_directory_pin(s,&b->parent);
+    if (a->node.kind==S_IFDIR || (b->exists && b->node.kind==S_IFDIR)) mdi_native_search_reset(s);
     mdi_leaf_displaced(s);
     return (int)md_host_rename(from_directory<0 ? s->objects : from_directory,from_directory<0 ? source : a->name,
         to_directory<0 ? s->objects : to_directory,to_directory<0 ? target : b->name,flags);
