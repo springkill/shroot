@@ -490,7 +490,9 @@ int mdi_catalogue_lookup(struct md_inode_store *s, const char *parent, const cha
     return r;
 }
 int mdi_lookup(struct md_inode_store *s,const struct mdi_node *parent,const char *name,struct mdi_node *node,struct stat *attributes,struct mdi_path_pin *pin) {
-    int r=mdi_catalogue_lookup(s,parent->id,name,node);
+    /* Catalogue publication promotes the entire parent chain first. A native
+     * directory selected by this walk can only have physical children. */
+    int r=parent->native ? -ENOENT : mdi_catalogue_lookup(s,parent->id,name,node);
     if (r==-ENOENT) return mdi_leaf_lookup(s,parent,name,node,attributes,pin);
     return !r && attributes ? mdi_stat(s,node,attributes) : r;
 }

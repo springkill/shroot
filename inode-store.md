@@ -366,20 +366,25 @@ rename to a directory with another owner records the moved entry's owner first.
 Unlink does not; an unlinked selector-less entry resolves its owner through its
 former parent while that directory exists, otherwise it reports root.
 
-Lookup walks components from the anchor with `fstatat`; `..` of a native
-directory is its physical parent, and open descriptors resolve their current path
-through `/proc`. A connection remembers the parent each descriptor walk, path
-walk, lookup or native birth observed, keyed by device/inode. The entry is used
-only while the entry's backing path and the parent's identity are unchanged, so
-later operations on the same directory cost one parent `fstatat` instead of a
-walk; the entry's own attributes and record are always read anew. A path walk
-below the anchor's children first tries its final component this way. Within one
-store operation, a node keeps the attributes and inherited owner observed by its
-walk; permission checks and owner projection reuse them instead of reading the
-parent again. No observation crosses an operation boundary. Its inherited owner stays exact because changing a
-directory's owner first pins its children. That pin retires remembered entries
-locally and increments the `native-owner-epoch` property, whose catalogue write
-retires them in other connections. Native renames, exchanges and replacements are single kernel
+Lookup below a native directory goes directly to its physical children. A
+catalogue child requires promotion of the parent chain first. A connection
+remembers the parent observed by walks, lookups and native births, keyed by
+device and inode. A matching backing path and a fresh `fstatat` of the parent
+allow a deep walk to resolve its final component without retracing the chain.
+Descriptor resolution normally obtains the current backing path through
+`/proc`. During an uninterrupted operation window the most recent native open
+or committed birth can supply that path and parent for a matching live FD.
+Local renames and removals, cache replacement, promotion and release of the
+store gate retire that shortcut. The store retains no borrowed FD number.
+
+Each operation reads the entry's current attributes and record. Checks of
+mode and ownership, including timestamp changes, can reuse that observation
+within the operation. Permission decisions are always made for the current
+caller. Pinning children before a parent owner change retires the remembered
+parents locally and increments the `native-owner-epoch` property, whose
+catalogue write retires them in other connections.
+
+Native renames, exchanges and replacements are single kernel
 renames: the kernel enforces emptiness and cycles, after a backing-prefix check
 rejects a move into the directory itself. A directory rename that would lengthen
 its backing promotes it instead, so descendants cannot exceed the backing bound.
@@ -635,7 +640,10 @@ per batch; changes between batches have ordinary non-snapshot traversal semantic
 An undersized first-record buffer fails without advancing the cursor. A successful
 batch publishes the last returned record's cookie; EOF leaves that cookie intact.
 Enumeration visits catalogue names, then native entries using a separate temporary
-directory description; a native directory has only the native phase. Large host
+directory description. A native directory has only the native phase. It opens
+a private reader relative to the retained directory when available and uses
+the resolved native parent's inode for `..`. A read may return a short batch
+after one physical buffer. Filtered records alone never imply EOF. Large host
 cookies use persistent store-wide mappings, keyed by the native tree's anchor;
 small cookies encode directly. Published offsets stay below INT32_MAX for F2FS
 directory-seek compatibility; exhausted cookie ranges fail with EOVERFLOW. These
@@ -747,7 +755,9 @@ independent of OCI parsing and launch-local directory attachments.
   descriptors, physical-permission directories and user-visible stat bypass it.
   No permission result or physical attribute snapshot is retained.
   Resolved nodes in the current view also prime the descriptor index by backing
-  device/inode, avoiding a second SQL lookup after open. Actual FD identity and
+  device/inode. Native opens and committed native births record the absence of a
+  catalogue backing in that view. Promotion invalidates this negative entry
+  through the backing dependency or an external version change. Actual FD identity and
   native attributes still come from the kernel; old copy-up backings retain their
   independent lookup. Cache insertion replaces existing keys rather than
   consuming another slot for an alias.

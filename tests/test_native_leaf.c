@@ -724,6 +724,19 @@ static void stat_observation(struct md_inode_store *s,int dir,const char *path) 
     leaf_stats=0;
     assert(!md_inode_stat(s,dir,"stat-observed",0,&st) && st.st_size==37 && st.st_ino==first.st_ino);
     assert(leaf_stats==1);
+    struct md_fs_request touch={.operation=MD_FS_UTIMENS,.directory={dir},.path={"stat-observed"},
+        .attributes={.seconds={123,456}}};
+    leaf_stats=0;
+    assert(!md_inode_metadata(s,&touch) && leaf_stats==1);
+    assert(!md_inode_fstat(s,fd,&st) && st.st_mtime==456);
+    struct md_identity stranger=md_identity_new(1001,1001);
+    const struct md_identity *saved=s->identity;
+    s->identity=&stranger;
+    touch.attributes.seconds[1]=789;
+    leaf_stats=0;
+    assert(md_inode_metadata(s,&touch)==-EPERM && leaf_stats==1);
+    s->identity=saved; md_identity_release(&stranger);
+    assert(!md_inode_fstat(s,fd,&st) && st.st_mtime==456);
     struct md_inode_store *writer; assert(!md_inode_store_open(path,0,&writer)); writer->identity=s->identity;
     struct md_fs_request change={.operation=MD_FS_CHOWN,.directory={fd},.attributes={.uid=42,.gid=43}};
     assert(!md_inode_metadata(writer,&change));
