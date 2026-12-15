@@ -291,7 +291,7 @@ int md_fs_root_location(struct md_filesystem *fs,const struct md_fs_anchor *orig
     int error=md_view_anchor_check(fs,origin->fd,origin);
     if (error) return error;
     if (md_view_base(fs->mounts,origin->mount) && fs->mounts->base.source<0) {
-        error=md_inode_object_id(fs->store,origin->fd,out->object);
+        error=md_inode_root_id(fs->store,origin->fd,out->object);
         if (!error && !strcmp(out->object,MDI_ROOT)) out->object[0]=0;
         return error;
     }
@@ -336,7 +336,7 @@ int md_fs_root_capture(struct md_filesystem *fs, int fd, const struct md_fs_anch
     if (r!=-EXDEV) return r;
     struct md_fs_request access={.operation=MD_FS_ACCESS,.directory={fd,-1},.mode=X_OK,.flags=MD_AT_EACCESS};
     r=md_inode_metadata(fs->store,&access);
-    if (!r) r=md_inode_object_id(fs->store,fd,out->object);
+    if (!r) r=md_inode_root_id(fs->store,fd,out->object);
     if (!r && !strcmp(out->object,MDI_ROOT)) out->object[0]=0;
     if (r==-EXDEV && fs->mounts) {
         /* A caller-captured native directory is already an admitted authority.

@@ -704,7 +704,12 @@ cover snapshots/publication, never filesystem IO.
 
 Absolute paths and absolute symlinks start at the selected root; `..` stops
 there. `md_fs_location` identifies the root by mount and backend object, not a
-pathname prefix. Inode-store roots and directories inside native attachments
+pathname prefix. The initial inode mount reselects a base root by catalogue ID
+alone. Selecting a native directory there publishes its existing inode and
+ancestors through the store's promotion owner before recording the ID. This
+preserves the guest read-only policy. Sealed stores already have catalogue
+directories. Attached roots retain their mount and object pins.
+Inode-store roots and directories inside native attachments
 share this contract, including rename and retained-descriptor lifetime. Cwd
 and existing descriptors are not moved or revoked: relative access through a
 retained directory outside the new root remains possible, as with Linux chroot.

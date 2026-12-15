@@ -152,6 +152,12 @@ static int walk(struct md_inode_store *s,int dirfd,const char *path,
             char target[PATH_MAX];
             ssize_t n = mdi_link_target(s, &next, target, sizeof(target));
             if (n < 0) return (int)n;
+            /* A pin belongs to the selected endpoint. A catalogue target
+             * supplies no replacement, and a second native pin would leak it. */
+            if (pin && pin->fd>=0) {
+                close(pin->fd);
+                *pin=(struct mdi_path_pin){.fd=-1,.regular_error=pin->regular_error};
+            }
             size_t rest_length = strlen(cursor);
             if (!n) return -ENOENT;
             if ((size_t)n + rest_length >= sizeof(target)) return -ENAMETOOLONG;

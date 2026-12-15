@@ -900,7 +900,9 @@ the original notification carrier.
 The engine can return one owned `O_PATH` anchor instead of a readable data FD for
 an admitted existing regular file or directory. Resolution, credentials, DAC, Landlock and
 mount checks use the same engine. Identity is checked with `fstat` on the opened
-pin, not a preceding pathname lookup. That verified identity and owned pin become
+pin. Following a terminal symlink releases its pin before walking the target,
+including when the next object comes from the catalogue. Only the final
+verified identity and owned pin become
 the existing FD-origin object without another open or stat. The guest reopens
 that exact object through the
 supervisor's proc FD, so rename, unlink and pathname replacement cannot redirect
