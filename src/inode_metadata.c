@@ -206,6 +206,7 @@ int mdi_setattr_permission(struct md_inode_store *s, const struct mdi_node *node
 int mdi_metadata(struct md_inode_store *s, const struct mdi_node *node, uint32_t uid, uint32_t gid, mode_t mode) {
     if (uid == UINT32_MAX || gid == UINT32_MAX || (mode & ~07777)) return -EINVAL;
     if (node->native) {
+        if (node->kind==S_IFDIR) mdi_native_search_reset(s);
         struct mdi_native_owner owner;
         int r=mdi_leaf_owner(s,node,&owner);
         /* A borrowed descriptor already pins this inode; reopening it would
@@ -317,6 +318,7 @@ int md_inode_metadata(struct md_inode_store *s, const struct md_fs_request *q) {
     int dir = r ? -1 : mdi_backing_directory(s, &node);
     if (!r && dir < 0) r = dir;
     if (!r && node.native && q->operation==MD_FS_CHOWN) {
+        if (node.kind==S_IFDIR) mdi_native_search_reset(s);
         struct mdi_native_owner owner;
         r=mdi_leaf_owner(s,&node,&owner);
         int fd=r ? -1 : mdi_backing_open(s,&node,O_PATH);

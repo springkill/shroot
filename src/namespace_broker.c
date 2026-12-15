@@ -911,9 +911,10 @@ static int native_offer(struct operation *op) {
     unsigned lease=0, flags=0,kind=0;
     if (md_fd_origins_exclusive(&op->order)) {
         struct md_fd_native native;
-        if (n->number==SYS_openat && !op->birth && md_fs_anchor_kind(op->output_origin)==S_IFREG
+        unsigned opened=n->number==SYS_openat && !op->birth ? md_fs_anchor_kind(op->output_origin) : 0;
+        if ((opened==S_IFREG || opened==S_IFDIR)
                 && !md_fd_origins_has_loans(op->context.task.files)) {
-            lease=MD_FD_VIEW_RESULT; kind=S_IFREG;
+            lease=MD_FD_VIEW_RESULT; kind=opened;
             flags=op->request.flags&O_CLOEXEC ? FD_CLOEXEC : 0;
         } else if (md_fd_origins_native(&op->order,(int)n->args[0],&native)
                 && md_fd_view_query(n->number,n->args,native.kind,native.flags)) {
@@ -922,7 +923,7 @@ static int native_offer(struct operation *op) {
     }
     pthread_mutex_lock(&op->owner->lock);
     op->native_plan=2;
-    if (lease && !op->task->stopped) {
+    if (lease && may_publish_view(op->task,c)) {
         md_fd_view_publish(&c->descriptor,lease,flags,kind);
     }
     op->native_started=md_cost_begin(op->owner->counts ? &op->owner->native_roundtrip : NULL);
@@ -932,6 +933,13 @@ static int native_offer(struct operation *op) {
     pthread_mutex_unlock(&op->owner->lock);
     md_cost_end(op->owner->counts ? &op->owner->native_prepare : NULL,start);
     return 2;
+}
+static void publish_descriptor(struct operation *op,int number,const struct md_fd_native *native) {
+    if (!md_fd_origins_exclusive(&op->order)) return;
+    pthread_mutex_lock(&op->owner->lock);
+    if (may_publish_view(op->task,op->channel))
+        md_fd_view_publish(&op->channel->descriptor,(unsigned)number+1,native->flags,native->kind);
+    pthread_mutex_unlock(&op->owner->lock);
 }
 static int native_descriptor(struct operation *op) {
     int number=(int)op->notification.data.args[0];
@@ -961,12 +969,7 @@ static int native_descriptor(struct operation *op) {
     if (slot_query) {
         /* The table turn owns a live kernel slot with authoritative flags.
          * Reading them or setting the same value needs no native effect. */
-        if (md_fd_origins_exclusive(&op->order)) {
-            pthread_mutex_lock(&op->owner->lock);
-            if (!op->task->stopped)
-                md_fd_view_publish(&op->channel->descriptor,(unsigned)number+1,native.flags,native.kind);
-            pthread_mutex_unlock(&op->owner->lock);
-        }
+        publish_descriptor(op,number,&native);
         cooperative_reply(op,MD_ENTRY_COMPLETED,command==F_GETFD ? native.flags : 0);
         if (op->owner->counts) ++op->owner->native_flags;
         return 1;
@@ -1074,6 +1077,17 @@ static int reply(struct operation *op, const void *data) {
          * another read immediately. Failed output never advances it. */
         if (!response.error && op->request.operation==MD_FS_GETDENTS)
             response.error=md_directory_seek_exact(op->directory,op->position);
+        /* Directory users commonly validate the FD before checking its flags.
+         * Only the live slot under this turn can grant a fresh view. The stat
+         * result itself says nothing about descriptor flags or cursor access. */
+        if (!response.error && op->request.operation==MD_FS_FSTAT && op->input_origin
+                && md_fs_anchor_kind(op->input_origin)==S_IFDIR && op->order.table
+                && !md_fd_origins_has_loans(op->order.table)) {
+            int number=(int)op->notification.data.args[0];
+            struct md_fd_native native;
+            if (md_fd_origins_native(&op->order,number,&native) && native.origin==op->input_origin)
+                publish_descriptor(op,number,&native);
+        }
         cooperative_reply(op,MD_ENTRY_COMPLETED,response.error ? response.error : response.val);
         return 1;
     }

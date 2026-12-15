@@ -412,11 +412,31 @@ int mdi_leaf_parent(struct md_inode_store *s,const struct mdi_node *node,struct 
 int mdi_parent(struct md_inode_store *s,const struct mdi_node *node,struct mdi_node *out) {
     return node->native ? mdi_leaf_parent(s,node,out) : mdi_node(s,node->parent,out);
 }
+enum { SEARCH_SLOTS=32, SEARCH_PROBES=4 };
+struct search_directory {
+    uint64_t epoch;
+    struct mdi_node node;
+};
+static struct search_directory *search_slot(struct md_inode_store *,const struct mdi_node *,
+        const char *,const char *);
 int mdi_leaf_lookup(struct md_inode_store *s,const struct mdi_node *parent,const char *name,struct mdi_node *out,struct stat *attributes,struct mdi_path_pin *pin) {
     if (parent->kind!=S_IFDIR || parent->source || !parent->attached) return -ENOENT;
     char path[NAME_MAX+34];
     /* No native entry exists beyond the bounded backing length. */
     if (leaf_path(path,parent->backing,name)) return -ENOENT;
+    /* Only plain intermediate directories can carry a search observation
+     * across calls within the same uninterrupted store gate. The walker
+     * still checks credentials and mount crossings on every component. */
+    struct search_directory *entry=NULL;
+    if (pin && pin->intermediate && !attributes && s->identity && mdi_window_retained(s)) {
+        entry=search_slot(s,parent,name,path);
+        if (entry && entry->epoch==s->native_search_epoch) {
+            *out=entry->node;
+            out->observed=s->operation_serial;
+            if (s->statistics) ++s->statistics->native_search_hits;
+            return 0;
+        }
+    }
     int directory=mdi_directory_pin(s,parent);
     const char *selected=directory<0 ? path : name;
     if (directory<0) directory=s->objects;
@@ -425,7 +445,14 @@ int mdi_leaf_lookup(struct md_inode_store *s,const struct mdi_node *parent,const
         /* A known type-only rejection must not open an fd. Even O_PATH
          * publishes OPEN/CLOSE on some kernels. Never authorize by name. */
         if (fstatat(directory,selected,&st,AT_SYMLINK_NOFOLLOW)) return -errno;
-        if (!S_ISREG(st.st_mode)) return leaf(s,parent,path,-1,&st,out,attributes);
+        if (!S_ISREG(st.st_mode)) {
+            int r=leaf(s,parent,path,-1,&st,out,attributes);
+            if (!r && entry && S_ISDIR(st.st_mode) && !(st.st_mode&S_ISVTX)) {
+                entry->epoch=s->native_search_epoch;
+                entry->node=*out;
+            }
+            return r;
+        }
         if (st.st_nlink>1) return -EXDEV;
         if (s->mount_boundary && md_inode_mount_contains(s->mount_boundary,st.st_dev,st.st_ino)) return -EXDEV;
         return pin->regular_error;
@@ -462,9 +489,30 @@ struct native_entry {
 };
 struct mdi_native_cache {
     struct native_entry entries[NATIVE_CACHE_SLOTS];
+    struct search_directory search[SEARCH_SLOTS];
     struct native_entry *recent;
     uint64_t moves;
 };
+static struct mdi_native_cache *native_cache(struct md_inode_store *s) {
+    if (!s->native_cache) s->native_cache=calloc(1,sizeof(*s->native_cache));
+    return s->native_cache;
+}
+static struct search_directory *search_slot(struct md_inode_store *s,const struct mdi_node *parent,
+        const char *name,const char *path) {
+    struct mdi_native_cache *cache=native_cache(s);
+    if (!cache || !s->native_search_epoch) return NULL;
+    uint64_t hash=parent->inode;
+    for (const unsigned char *p=(const unsigned char *)name;*p;++p) hash=(hash^*p)*UINT64_C(1099511628211);
+    /* Ancestors on one route can hash to the same slot. Probe a bounded
+     * neighborhood, falling back to the live lookup if all slots are busy. */
+    unsigned first=(hash^(hash>>32))%SEARCH_SLOTS;
+    for (unsigned i=0;i<SEARCH_PROBES;++i) {
+        struct search_directory *entry=&cache->search[(first+i)%SEARCH_SLOTS];
+        if (entry->epoch!=s->native_search_epoch || (!strcmp(entry->node.backing,path)
+                && !strcmp(entry->node.parent,parent->id) && !strcmp(entry->node.scope,parent->scope))) return entry;
+    }
+    return NULL;
+}
 void mdi_leaf_forget(struct md_inode_store *s) { ++s->native_generation; }
 void mdi_leaf_displaced(struct md_inode_store *s) {
     if (s->native_cache) ++s->native_cache->moves;
@@ -483,7 +531,7 @@ static void resolved_parent(struct md_inode_store *s,dev_t device,ino_t inode,
         const struct mdi_node *parent,const char *backing) {
     uint64_t epoch=mdi_cache_epoch(s);
     if (!epoch) return;
-    if (!s->native_cache && !(s->native_cache=calloc(1,sizeof(*s->native_cache)))) return;
+    if (!native_cache(s)) return;
     struct native_entry *e=&s->native_cache->entries[slot(device,inode)];
     e->backing[0]=0;
     e->epoch=epoch; e->generation=s->native_generation;
@@ -706,6 +754,7 @@ int mdi_leaf_owner(struct md_inode_store *s,const struct mdi_node *node,struct m
 }
 int mdi_leaf_attribute_set(struct md_inode_store *s,const struct mdi_node *node,int cap,
         const void *value,size_t size,mode_t mode) {
+    if (node->kind==S_IFDIR) mdi_native_search_reset(s);
     struct mdi_native_owner owner;
     int r=mdi_leaf_owner(s,node,&owner);
     if (r) return r;

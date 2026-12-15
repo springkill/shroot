@@ -962,14 +962,19 @@ A confirmed virtual object's slot can supply `F_GETFD` and an unchanged
 That publication grants no native `F_GETFL`, seek, or device ioctl. Changes to
 flags and provider-specific effects retain their respective owners.
 
-An admitted existing regular-file open, seek or native descriptor query on an
-exclusively owned table can publish one value-only `md_fd_view`. Open binds it only to its
-completed native result, never an expected FD or a provisional file birth.
-Subsequent `lseek` calls on that FD execute in the
-identified resident entry, without another worker request. Linux still owns the
-shared OFD cursor and validates the offset and whence. `F_GETFD` and unchanged
-`F_SETFD` use the authoritative descriptor flags; `F_GETFL` reads the actual
-kernel OFD. Regular-file `FIONREAD` uses the existing admitted native-effect gate
+On an exclusively owned table, an admitted open of an existing regular file or
+directory, a regular-file seek or a native descriptor query can publish one
+value-only `md_fd_view`. Open binds the view to its completed native result.
+Provisional births have no view. After a successful directory `fstat`, including
+an empty-path stat, the worker can publish a fresh view if the live slot still
+identifies the captured native directory under the table turn. Active loans and
+typed wrappers exclude that path.
+
+`F_GETFD` and unchanged `F_SETFD` use the authoritative descriptor flags.
+`F_GETFL` reads the current kernel OFD. Directory enumeration and seeks keep
+the acknowledged directory cursor. For regular files the resident caller
+can issue `lseek` directly, with Linux validating the shared offset and whence.
+Regular-file `FIONREAD` uses the existing admitted native-effect gate
 with a private completion journal, without overwriting a preceding operation's
 pending retirement. Size and available bytes are read by the kernel, not cached.
 The same command on devices, pipes and watches retains its ordinary owner.

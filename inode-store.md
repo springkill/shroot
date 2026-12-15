@@ -380,7 +380,16 @@ descriptor still supplies its own fresh stat and metadata. Local renames and
 removals, cache replacement, promotion and release of the store gate retire
 these shortcuts. The store retains no borrowed FD number.
 
-Each operation reads the entry's current attributes and record. Checks of
+During one uninterrupted store window, ordinary path walks can reuse a plain
+native intermediate directory for search. Each of 32 slots holds the exact
+backing path, parent identity, scope and directory observation. A collision
+can cost a fresh lookup. Every step still checks the current caller's search
+permission and mount placement. A new admission, catalogue write admission,
+directory creation, removal, move, promotion or change to directory mode, owner
+or ACL retires the observations. Constrained walks, encoded directories, final
+entries and descriptor attributes use the live lookup.
+
+Each operation reads the final entry's current attributes and record. Checks of
 mode and ownership, including timestamp changes, can reuse that observation
 within the operation. Permission decisions are always made for the current
 caller. Pinning children before a parent owner change retires the remembered
@@ -757,8 +766,9 @@ independent of OCI parsing and launch-local directory attachments.
   that the directory itself is empty. Name-row hooks, external data-version
   changes and rollback retire that fact before hardlink/overlay publication
   can make a catalogue entry visible.
-  Other writers invalidate the cache on the next admission. Native attributes
-  and permission decisions are not cached.
+  Other writers invalidate the cache on the next admission. The catalogue
+  cache holds no native attributes or permission decisions. Native directory
+  search observations have the shorter window lifetime described above.
   Within one locked operation/window, permission checks may reuse validation of
   logical directory physical identities in a 256-entry set-associative table.
   This avoids repeated
@@ -768,7 +778,7 @@ independent of OCI parsing and launch-local directory attachments.
   write retire this validation set. Leased source directories follow the same
   backing-identity contract. Native leaves, retained
   descriptors, physical-permission directories and user-visible stat bypass it.
-  No permission result or physical attribute snapshot is retained.
+  The validation set retains no permission result or physical attribute snapshot.
   Resolved nodes in the current view also prime the descriptor index by backing
   device/inode. Native opens and committed native births record the absence of a
   catalogue backing in that view. Promotion invalidates this negative entry

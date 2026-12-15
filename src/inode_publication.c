@@ -121,6 +121,7 @@ static int publish(struct md_inode_store *s,const struct intent *p) {
         s->write_transaction ? s->recording : mdi_watch_active(s);
     if (markers<0) r=markers;
     if (!r && markers) r=watch_boundary(s,1);
+    if (!r && kind==S_IFDIR) mdi_directory_checks_reset(s);
     if (!r && a) r=(int)md_host_rename(directory,p->name,s->objects,p->object,RENAME_NOREPLACE);
     /* Promotion changes representation, not the visible parent contents. */
     if (!r && a && futimens(directory,times)) r=-errno;

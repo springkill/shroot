@@ -310,13 +310,18 @@ static void descriptor_lease(void) {
     assert(md_entry_view_descriptor(&c)==-1);
     args[0]=42; args[1]=FIONREAD; args[2]=0;
     assert(md_fd_view_query(SYS_ioctl,args,S_IFREG,0));
+    assert(!md_fd_view_query(SYS_ioctl,args,S_IFDIR,0));
+    assert(!md_fd_view_query(SYS_lseek,args,S_IFDIR,0));
     assert(!md_fd_view_query(SYS_ioctl,args,S_IFCHR,0));
     assert(!md_fd_view_query(SYS_ioctl,args,S_IFIFO,0));
     args[1]=F_GETFL;
+    assert(md_fd_view_query(SYS_fcntl,args,S_IFDIR,0));
     assert(md_fd_view_query(SYS_fcntl,args,S_IFIFO,0));
     assert(!md_fd_view_query(SYS_fcntl,args,0,0));
     args[1]=F_GETFD; assert(md_fd_view_query(SYS_fcntl,args,0,0));
     args[1]=F_SETFD; args[2]=FD_CLOEXEC;
+    assert(md_fd_view_query(SYS_fcntl,args,S_IFDIR,FD_CLOEXEC));
+    assert(!md_fd_view_query(SYS_fcntl,args,S_IFDIR,0));
     assert(md_fd_view_query(SYS_fcntl,args,0,FD_CLOEXEC));
     assert(!md_fd_view_query(SYS_fcntl,args,0,0));
     md_entry_set_worker_fd(&c,63,1); assert(md_entry_worker_fd(&c,63));

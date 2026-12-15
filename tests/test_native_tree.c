@@ -518,6 +518,76 @@ static void retained_open(const char *path) {
     audit(s); md_inode_store_close(s);
     puts("PASS retained open follows live permissions, local exchange, peer rename after pause and removal");
 }
+static void retained_search(const char *path) {
+    struct md_inode_store *s=open_store(path,1);
+    struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000);
+    s->identity=&root;
+    int top=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(top>=0);
+    assert(!md_inode_import_metadata(s,top,0,0,0755) && !close(top));
+    assert(!md_inode_mkdir(s,-1,"/a",0755) && !md_inode_mkdir(s,-1,"/b",0700));
+    assert(!md_inode_mkdir(s,-1,"/a/d",0755));
+    int fd=md_inode_open(s,-1,"/a/d/file",O_RDWR|O_CREAT|O_EXCL,0644);
+    int dir=md_inode_open(s,-1,"/a/d",O_RDONLY|O_DIRECTORY,0);
+    assert(fd>=0 && dir>=0 && native(s,"/a/d"));
+    struct md_inode_store *peer=open_store(path,0); peer->identity=&root;
+    assert(!md_inode_operation_window_begin(s));
+    struct md_inode_statistics stats={0}; md_inode_measure(s,&stats);
+    struct stat st;
+    assert(md_inode_stat(s,-1,"/a/missing",0,&st)==-ENOENT);
+    assert(md_inode_stat(s,-1,"/a/missing",0,&st)==-ENOENT && stats.native_search_hits);
+    assert(!md_inode_stat(s,-1,"/a/d/file",0,&st) && !st.st_size);
+    assert(write(fd,"abc",3)==3);
+    assert(!md_inode_stat(s,-1,"/a/d/file",0,&st) && st.st_size==3);
+    assert(!md_inode_stat(s,-1,"/a/d/.",0,&st) && st.st_nlink==directory_links(2));
+    assert(!md_inode_mkdir(s,-1,"/a/d/child",0755));
+    assert(!md_inode_stat(s,-1,"/a/d/.",0,&st) && st.st_nlink==directory_links(3));
+    assert(!md_inode_unlink(s,-1,"/a/d/child",AT_REMOVEDIR));
+    assert(!md_inode_stat(s,-1,"/a/d/.",0,&st) && st.st_nlink==directory_links(2));
+
+    assert(!change_mode(s,dir,NULL,0700));
+    assert(!md_inode_stat(s,-1,"/a/d/file",0,&st));
+    s->identity=&user;
+    assert(md_inode_stat(s,-1,"/a/d/file",0,&st)==-EACCES);
+    s->identity=&root;
+    assert(!change_mode(s,-1,"/a/d",0755));
+    assert(!md_inode_stat(s,-1,"/a/d/file",0,&st));
+    struct { uint32_t version; struct md_acl_entry entries[5]; } acl={.version=2,.entries={
+        {MD_ACL_USER_OBJ,7,UINT32_MAX},{MD_ACL_USER,0,1000},{MD_ACL_GROUP_OBJ,5,UINT32_MAX},
+        {MD_ACL_MASK,5,UINT32_MAX},{MD_ACL_OTHER,5,UINT32_MAX}}};
+    struct md_fs_request q={.operation=MD_FS_SETACL,.directory={dir,-1},.mode=MD_ACL_ACCESS,
+        .value=&acl,.value_size=sizeof(acl),.capacity=sizeof(acl)};
+    struct md_fs_result result={0}; md_inode_acl(s,&q,&result,NULL); assert(!result.error);
+    s->identity=&user;
+    assert(md_inode_stat(s,-1,"/a/d/file",0,&st)==-EACCES);
+    s->identity=&root;
+    assert(!md_inode_rename(s,-1,"/a",-1,"/b",RENAME_EXCHANGE));
+    s->identity=&user;
+    assert(md_inode_stat(s,-1,"/a/d/file",0,&st)==-EACCES);
+    s->identity=&root;
+    assert(!md_inode_stat(s,-1,"/b/d/file",0,&st) && st.st_size==3);
+    assert(!md_inode_link(s,-1,"/b/d/file",-1,"/alias",0));
+    assert(!md_inode_stat(s,-1,"/b/d/file",0,&st) && st.st_nlink==2);
+    assert(!md_inode_mkdir(s,-1,"/fresh",0755));
+    assert(!md_inode_mkdir(s,-1,"/owned",0700));
+    assert(md_inode_stat(s,-1,"/owned/none",0,&st)==-ENOENT);
+    owner(s,"/owned",1000,1000,0);
+    s->identity=&user;
+    assert(md_inode_stat(s,-1,"/owned/none",0,&st)==-ENOENT);
+    s->identity=&root;
+    assert(md_inode_stat(s,-1,"/fresh/missing",0,&st)==-ENOENT);
+    assert(!md_inode_operation_window_pause(s));
+    assert(!change_mode(peer,-1,"/fresh",0700));
+    s->identity=&user;
+    assert(md_inode_stat(s,-1,"/fresh/missing",0,&st)==-EACCES);
+    assert(!md_inode_operation_window_end(s));
+    assert(!md_inode_operation_window_begin(s));
+    assert(md_inode_stat(s,-1,"/fresh/missing",0,&st)==-EACCES);
+    assert(!md_inode_operation_window_end(s));
+    md_inode_measure(s,NULL); s->identity=&root;
+    assert(!close(fd) && !close(dir)); md_inode_store_close(peer);
+    audit(s); md_inode_store_close(s);
+    puts("PASS native search rechecks identities, permissions, ACL, links, exchange, promotion and gate handoff");
+}
 static void retained_set(const char *path) {
     struct md_inode_store *s=open_store(path,1);
     struct md_identity root=md_identity_new(0,0); s->identity=&root;
@@ -734,6 +804,7 @@ int main(int argc,char **argv) {
     test_format(store,sizeof(store),"%s/queries",argv[1]); native_queries(store);
     test_format(store,sizeof(store),"%s/links",argv[1]); link_pins(store);
     test_format(store,sizeof(store),"%s/retained",argv[1]); retained_open(store);
+    test_format(store,sizeof(store),"%s/search",argv[1]); retained_search(store);
     test_format(store,sizeof(store),"%s/set",argv[1]); retained_set(store);
     test_format(store,sizeof(store),"%s/cursors",argv[1]); native_cursors(store);
     test_format(store,sizeof(store),"%s/promotion",argv[1]); promotion(store);

@@ -131,7 +131,7 @@ static int walk(struct md_inode_store *s,int dirfd,const char *path,
             next=current;
             if (!r && last && attributes) r=mdi_stat(s,&next,attributes);
         } else {
-            struct mdi_path_pin directory={.fd=-1,.regular_error=-ENOTDIR};
+            struct mdi_path_pin directory={.fd=-1,.regular_error=-ENOTDIR,.intermediate=!last && !resolve};
             struct mdi_path_pin *selection=!last || (slash && follow!=MDI_ENTRY) ? &directory : pin;
             r=mdi_path_step(s,&current,name,cursor,resolve,&next,last ? attributes : NULL,selection);
         }

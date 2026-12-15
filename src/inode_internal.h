@@ -126,6 +126,9 @@ struct md_inode_store {
     sqlite3_int64 locked_version;
     unsigned directory_check_count;
     uint64_t directory_check_epoch;
+    /* A directory mutation can change a search component or its link count
+     * without changing a catalogue row. Do not discard unrelated FD proofs. */
+    uint64_t native_search_epoch;
     struct mdi_directory_check directory_checks[256];
     sqlite3_stmt *queries[MDI_QUERY_COUNT];
     struct mdi_publication *publication;
@@ -139,7 +142,11 @@ struct md_inode_store {
 static inline int mdi_window_retained(const struct md_inode_store *s) {
     return s->operation_window && !s->operation_window_paused;
 }
+static inline void mdi_native_search_reset(struct md_inode_store *s) {
+    ++s->native_search_epoch;
+}
 static inline void mdi_directory_checks_reset(struct md_inode_store *s) {
+    mdi_native_search_reset(s);
     s->directory_check_count=0;
     ++s->directory_check_epoch;
 }
@@ -169,12 +176,11 @@ struct mdi_node {
     /* Selector-less physical children are root-owned instead of inheriting
      * this directory's logical owner (catalogue directories before revision 8). */
     int root_leaves;
-    /* Native leaves are never cached. A positive descriptor borrows fd+1 only
-     * for the enclosing operation, including after unlink or pathname reuse. */
+    /* A positive descriptor borrows fd+1 only for the enclosing operation,
+     * including after unlink or pathname reuse. */
     int native, descriptor;
-    /* For a native node, the store operation whose physical observation built
-     * it under the store gate, or 0, and the owner it inherits from its parent
-     * in that observation. */
+    /* For a native node, the store operation validating this observation
+     * under the gate, or 0, and the owner inherited from its parent. */
     uint64_t observed;
     uint32_t inherited_uid, inherited_gid;
     /* Logical inode of a native parent observed during this walk, for '..'. */
@@ -185,9 +191,10 @@ struct mdi_location {
     char name[NAME_MAX+1];
     int exists, special, trailing;
 };
-/* Optional final native-leaf capture. The caller owns fd on success; metadata
- * and identity come from that exact descriptor, never another pathname lookup. */
-struct mdi_path_pin { int fd,regular_error; struct stat physical; };
+/* Only unconstrained intermediate steps may reuse directory observations.
+ * For final native-leaf capture the caller owns fd on success. Metadata
+ * and identity come from that exact descriptor. */
+struct mdi_path_pin { int fd,regular_error,intermediate; struct stat physical; };
 /* Borrowed physical directory, or -1. Never substitutes catalogue admission. */
 int mdi_directory_pin(const struct md_inode_store *,const struct mdi_node *);
 int mdi_overlay_native_name(struct md_inode_store *,const struct mdi_node *,const char *);
