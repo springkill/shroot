@@ -160,8 +160,29 @@ static void directory_identity(struct md_filesystem *fs) {
     assert(stream>=0);
     struct md_fs_request scan={.operation=MD_FS_GETDENTS,.directory={stream,-1},.origin={base,NULL}};
     assert(md_fs_context_operation_window(&context,&scan,0)==s);
+    unsigned char entries[512];
+    int64_t position=-1;
+    struct md_fs_output listing={.data=entries,.capacity=sizeof(entries),.directory_position=&position};
+    struct md_fs_result result;
+    struct md_inode_statistics stats={0};
+    scan.capacity=sizeof(entries);
+    md_inode_measure(s,&stats);
+    assert(!md_inode_operation_window_begin(s));
+    md_fs_execute(fs,&scan,&result,&listing);
+    assert(!result.error && result.size>48 && position>0 && stats.stream_checks==1);
+    assert(!s->directory_stream && !s->directory_pins && lseek(stream,0,SEEK_CUR)==0);
+    int other=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(other>=0);
+    scan.directory[0]=other;
+    md_fs_execute(fs,&scan,&result,&listing);
+    assert(result.error==-ESTALE && !s->directory_stream && lseek(other,0,SEEK_CUR)==0);
+    assert(!close(other));
     scan.directory[0]=file;
     assert(!md_fs_context_operation_window(&context,&scan,0));
+    md_fs_execute(fs,&scan,&result,&listing);
+    assert(result.error==-ESTALE && !s->directory_stream && stats.stream_checks==1);
+    assert(!md_inode_operation_window_end(s));
+    md_inode_measure(s,NULL);
+    puts("PASS directory stream membership checks the captured OFD without advancing its cursor");
     scan.directory[0]=stream; scan.origin[0]=NULL;
     assert(!md_fs_context_operation_window(&context,&scan,0));
     assert(!close(stream));
@@ -174,6 +195,25 @@ static void directory_identity(struct md_filesystem *fs) {
     s->identity=&owner;
     assert(!md_inode_import_metadata(s,fd,0,0,0755));
     assert(!md_inode_rename(s,-1,"/pinned-directory",-1,"/pinned-moved",0));
+    /* The anchor follows the renamed directory. A nested target must not
+     * accidentally use that same pin for its own final component. */
+    struct md_fs_request add={.operation=MD_FS_MKDIR,.origin={base,NULL},
+        .directory={fd,-1},.path={"child",NULL},.mode=0755};
+    md_fs_execute(fs,&add,&result,NULL); assert(!result.error);
+    add.operation=MD_FS_CREATE; add.path[0]="child/item"; add.mode=0644;
+    md_fs_execute(fs,&add,&result,NULL);
+    assert(!result.error && result.fd>=0 && !close(result.fd));
+    add.operation=MD_FS_MKNOD; add.path[0]="regular"; add.mode=S_IFREG|0644;
+    md_fs_execute(fs,&add,&result,NULL); assert(!result.error);
+    add.operation=MD_FS_SYMLINK; add.path[0]="alias"; add.path[1]="child/item"; add.mode=0;
+    md_fs_execute(fs,&add,&result,NULL); assert(!result.error);
+    opens(fs,base,"alias",O_RDONLY,0,0);
+    opens(fs,base,"item",O_RDONLY,0,-ENOENT);
+    opens(fs,base,"regular",O_RDONLY,0,0);
+    assert(!md_inode_unlink(s,-1,"/pinned-moved/alias",0));
+    assert(!md_inode_unlink(s,-1,"/pinned-moved/regular",0));
+    assert(!md_inode_unlink(s,-1,"/pinned-moved/child/item",0));
+    assert(!md_inode_unlink(s,-1,"/pinned-moved/child",AT_REMOVEDIR));
     assert(!ftruncate(file,17));
     struct md_fs_result r=request(fs,base,fd,MD_FS_STAT,"value",0,0,NULL);
     assert(!r.error && r.info.size==17);

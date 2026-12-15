@@ -85,7 +85,8 @@ pending-publication hint used by independently running owners.
 `inode_native.c` owns native regular-leaf creation and sparse logical metadata,
 including retained O_PATH and open-unlinked descriptions.
 `inode_leaf.c` connects those leaves to path/FD resolution, admission and
-materialization at shared-source boundaries. Native leaf nodes are not cached.
+materialization at shared-source boundaries. Terminal native attributes are
+read from the backing on every operation.
 `inode_overlay_native.c` owns writable-upper eligibility and atomic publication
 of shared native leaves into their upper/merged catalogue projections.
 `inode_view.c` owns retained namespace projections within one store transaction
@@ -375,8 +376,8 @@ Descriptor resolution normally obtains the current backing path through
 `/proc`. During an uninterrupted operation window a native open, committed
 birth or validated descriptor lookup can supply the path and parent for a
 matching live FD. Other descriptors whose current proc path identifies the
-same parent may reuse that directory identity under the same gate. Each
-descriptor still supplies its own fresh stat and metadata. Local renames and
+same parent may reuse that directory identity under the same gate. Requests
+for descriptor attributes still take their own fresh stat. Local renames and
 removals, cache replacement, promotion and release of the store gate retire
 these shortcuts. The store retains no borrowed FD number.
 
@@ -386,8 +387,17 @@ backing path, parent identity, scope and directory observation. A collision
 can cost a fresh lookup. Every step still checks the current caller's search
 permission and mount placement. A new admission, catalogue write admission,
 directory creation, removal, move, promotion or change to directory mode, owner
-or ACL retires the observations. Constrained walks, encoded directories, final
-entries and descriptor attributes use the live lookup.
+or ACL retires the observations. An operation-owned directory anchor also
+allows an ordinary relative walk to reuse a plain, attached starting directory
+after a negative catalogue check. Four slots hold these observations by device
+and inode. Only the current request supplies the descriptor. Constrained walks,
+encoded directories, final entries and descriptor attributes use live lookup.
+
+A matching directory pin can shorten the host path for lookup, creation,
+rename and removal. The backing length limit still applies to the full name.
+For a separately supplied directory stream, local enumeration can use the
+origin check's physical stat for membership under the same retained gate.
+Attachment and cursor delivery are checked independently.
 
 Each operation reads the final entry's current attributes and record. Checks of
 mode and ownership, including timestamp changes, can reuse that observation
@@ -465,7 +475,10 @@ and removes the intent in one FULL transaction. The connection reuses prepared
 statements for the intent, object and view projections. Each use binds the
 current identity and releases its cursor before commit. Recovery derives the
 object scope from the saved parent, even when another view opens the store.
-The metadata owner reads ownership and mode from the validated leaf.
+The metadata owner projects ownership and mode from the same physical
+observation used to validate the leaf. Attribute import takes the access ACL
+and file capability together from one validated native record. Virtual
+extended attributes have their own copy step.
 The gate stays held as the original operation resumes and supplies its own
 logical events.
 Guest mount/superblock read-only policy is separate from sealed-store admission.
@@ -605,8 +618,10 @@ A bounded, connection-local prefix cache remembers up to 128 resolved directory
 routes, with at most 32 nodes per route. Catalogue mutation, rollback and an
 external data-version change retire routes. Every reuse rechecks ancestor search
 permissions, host-provider boundaries and exact current mount placement. The
-root and starting directory identity are part of the key. Terminal entries and
-native attributes are never cached here; symlink traversal, dot components,
+root and starting directory identity are part of the key. A route may extend
+through plain native directories already reused for search, subject to the
+same gate and directory invalidations. The caller supplies the starting node
+on every lookup. Terminal entries, symlink traversal, dot components,
 constrained walks and deeper suffixes continue through the ordinary resolver.
 
 Directory hard links and moves into descendants are rejected. Replacing or

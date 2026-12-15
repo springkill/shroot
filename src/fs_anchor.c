@@ -69,17 +69,20 @@ int md_fs_anchor_same(const struct md_fs_anchor *a, const struct md_fs_anchor *b
 const struct md_mount_namespace *md_fs_anchor_view(const struct md_fs_anchor *p) {
     return p ? p->view : NULL;
 }
-int md_fs_anchor_check_fd(const struct md_fs_anchor *p, int fd) {
+static int check_fd(const struct md_fs_anchor *p, int fd,struct stat *st) {
     if (!p || fd<0) return -EINVAL;
     /* The retained anchor owns this descriptor until its final release. Only
      * a separately supplied descriptor needs a kernel identity check. */
     if (fd==p->fd) return 0;
     if (p->child) return -ESTALE;
-    struct stat st;
-    if (fstat(fd,&st)) return -errno;
-    return (st.st_dev==p->device && st.st_ino==p->inode)
-        || (p->endpoint.inode && st.st_dev==p->endpoint.device && st.st_ino==p->endpoint.inode)
+    if (fstat(fd,st)) return -errno;
+    return (st->st_dev==p->device && st->st_ino==p->inode)
+        || (p->endpoint.inode && st->st_dev==p->endpoint.device && st->st_ino==p->endpoint.inode)
         ? 0 : -ESTALE;
+}
+int md_fs_anchor_check_fd(const struct md_fs_anchor *p,int fd) {
+    struct stat st;
+    return check_fd(p,fd,&st);
 }
 static struct md_fs_anchor *create(struct md_inode_lifetime *lifetime,
         struct md_mount_namespace *view, struct md_view_mount *mount, int fd, int pin, dev_t device, ino_t inode) {
@@ -112,9 +115,13 @@ struct md_fs_anchor *md_view_anchor_import(struct md_inode_lifetime *lifetime,
     if (r) { errno=-r; return NULL; }
     return create(lifetime,view,mount,fd,pin,device,inode);
 }
-int md_view_anchor_check(struct md_filesystem *fs, int fd, const struct md_fs_anchor *p) {
+int md_view_anchor_observe(struct md_filesystem *fs,int fd,const struct md_fs_anchor *p,struct stat *st) {
     if (!md_inode_lifetime_same(md_inode_store_lifetime(fs->store),p->lifetime)) return -ESTALE;
-    return md_fs_anchor_check_fd(p,fd);
+    return check_fd(p,fd,st);
+}
+int md_view_anchor_check(struct md_filesystem *fs, int fd, const struct md_fs_anchor *p) {
+    struct stat st;
+    return md_view_anchor_observe(fs,fd,p,&st);
 }
 int md_view_anchor_duplicate(struct md_filesystem *fs,struct md_mount_namespace *view,
         struct md_view_mount *mount,int fd,struct md_fs_anchor **out) {

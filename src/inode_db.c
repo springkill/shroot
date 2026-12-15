@@ -447,7 +447,7 @@ int mdi_directory_pin(const struct md_inode_store *s,const struct mdi_node *node
             return pins->entries[i].fd;
     return -1;
 }
-int mdi_fd(struct md_inode_store *s, int fd, struct mdi_node *node) {
+static int resolve_fd(struct md_inode_store *s,int fd,struct mdi_node *node,int walk) {
     const struct mdi_directory_pins *pins=s->directory_pins;
     if (pins) for (unsigned i=0;i<pins->count;++i) if (pins->entries[i].fd==fd) {
         struct stat identity={.st_dev=pins->entries[i].device,
@@ -457,12 +457,20 @@ int mdi_fd(struct md_inode_store *s, int fd, struct mdi_node *node) {
             if (s->statistics) ++s->statistics->directory_pin_hits;
             return r ? r : node->kind==S_IFDIR ? 0 : -EIO;
         }
+        if (walk && s->identity && mdi_window_retained(s) && s->native_search_epoch)
+            return mdi_leaf_start(s,fd,&identity,node);
         break;
     }
     struct stat st;
     if (fstat(fd,&st)) return -errno;
     int r=descriptor_node(s,&st,node);
     return r==-EXDEV ? mdi_leaf_descriptor(s,fd,&st,node) : r;
+}
+int mdi_fd(struct md_inode_store *s,int fd,struct mdi_node *node) {
+    return resolve_fd(s,fd,node,0);
+}
+int mdi_walk_start(struct md_inode_store *s,int fd,struct mdi_node *node) {
+    return resolve_fd(s,fd,node,1);
 }
 static int catalogue_empty(struct md_inode_store *s,const char *parent) {
     const struct mdi_cache_key key={.query=MDI_EMPTY,.id=parent};
@@ -566,7 +574,12 @@ int mdi_backing_stat(struct md_inode_store *s, const struct mdi_node *node, stru
 }
 int mdi_fd_membership(struct md_inode_store *s, int fd, struct mdi_node *node, int *attached) {
     struct stat st;
-    if (fstat(fd, &st)) return -errno;
+    /* A local getdents already checked this distinct OFD against its origin
+     * under this gate. Still resolve its live membership and attachment. */
+    if (s->directory_stream && fd==s->directory_stream->fd && mdi_window_retained(s)) {
+        st=s->directory_stream->physical;
+        if (s->statistics) ++s->statistics->stream_checks;
+    } else if (fstat(fd, &st)) return -errno;
     if (s->statistics) s->statistics->membership_queries++;
     int r = descriptor_node(s, &st, node);
     if (r==-EXDEV) r=mdi_leaf_descriptor(s,fd,&st,node);
@@ -633,7 +646,9 @@ int mdi_access(struct md_inode_store *s, const struct mdi_node *node, int mode) 
 int mdi_parent_writable(struct md_inode_store *s, const struct mdi_node *node) {
     int r = mdi_access(s, node, W_OK | X_OK);
     struct stat st;
-    if (!r) r = mdi_permission_stat(s, node, &st);
+    /* Guest DAC already obtained the validated permission projection. The
+     * host faccessat2 path alone still needs a backing identity check. */
+    if (!r && !s->identity) r = mdi_permission_stat(s, node, &st);
     if (!r && !node->attached) r = -ENOENT;
     return r;
 }

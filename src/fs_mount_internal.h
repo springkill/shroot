@@ -272,6 +272,8 @@ void md_view_location_close(struct md_view_location *);
 int md_view_fdpath(int fd, char *, size_t);
 int md_mount_id_allocate(unsigned *);
 int md_view_anchor_check(struct md_filesystem *, int fd, const struct md_fs_anchor *);
+/* The retained descriptor needs no fstat. Only a distinct fd fills the observation. */
+int md_view_anchor_observe(struct md_filesystem *,int,const struct md_fs_anchor *,struct stat *);
 /* Consumes a validated O_PATH descriptor only on success; retains the owners. */
 struct md_fs_anchor *md_view_anchor_new(struct md_inode_lifetime *, struct md_mount_namespace *,
         struct md_view_mount *, int fd, dev_t, ino_t);

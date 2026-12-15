@@ -242,7 +242,7 @@ int mdi_publication_promote(struct md_inode_store *s,const struct mdi_node *pare
     if (!r && fstat(fd,&st)) r=-errno;
     if (!r && ((st.st_mode^expected->st_mode)&S_IFMT)) r=-ESTALE;
     if (!r && !matches(&st,&p)) r=-ESTALE;
-    if (!r) r=mdi_native_stat(fd,&st,&owner);
+    if (!r) r=mdi_native_project(fd,&st,NULL,&owner);
     if (!r) { p.uid=st.st_uid; p.gid=st.st_gid; p.mode=st.st_mode&07777; }
     if (!r && !link) r=mdi_sync(s,fd);
     if (!r) r=mdi_sync(s,directory);
