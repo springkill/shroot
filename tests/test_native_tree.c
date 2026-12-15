@@ -518,6 +518,42 @@ static void retained_open(const char *path) {
     audit(s); md_inode_store_close(s);
     puts("PASS retained open follows live permissions, local exchange, peer rename after pause and removal");
 }
+static void retained_set(const char *path) {
+    struct md_inode_store *s=open_store(path,1);
+    struct md_identity root=md_identity_new(0,0); s->identity=&root;
+    int top=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(top>=0);
+    assert(!md_inode_import_metadata(s,top,0,0,0755) && !close(top));
+    assert(!md_inode_mkdir(s,-1,"/a",0755));
+    enum { COUNT=80 };
+    int fd[COUNT]; ino_t ino[COUNT]; char name[PATH_MAX],actual[PATH_MAX];
+    struct stat st;
+    assert(!md_inode_operation_window_begin(s));
+    for (unsigned i=0;i<COUNT;++i) {
+        test_format(name,sizeof(name),"/a/file%u",i);
+        int created=md_inode_create(s,-1,name,0644); assert(created>=0 && !close(created));
+        fd[i]=md_inode_open(s,-1,name,O_RDONLY,0);
+        assert(fd[i]>=0 && !md_inode_fstat(s,fd[i],&st));
+        ino[i]=st.st_ino;
+    }
+    /* More live objects than slots, then replacement of an FD number. */
+    for (unsigned i=0;i<COUNT;++i) {
+        test_format(name,sizeof(name),"/a/file%u",i);
+        assert(!md_inode_path(s,fd[i],actual,sizeof(actual)) && !strcmp(name,actual));
+        assert(!md_inode_fstat(s,fd[i],&st) && st.st_ino==ino[i]);
+    }
+    assert(dup2(fd[0],fd[1])==fd[1]);
+    assert(!md_inode_fstat(s,fd[1],&st) && st.st_ino==ino[0]);
+    assert(!md_inode_rename(s,-1,"/a",-1,"/b",0));
+    assert(!md_inode_path(s,fd[1],actual,sizeof(actual)) && !strcmp(actual,"/b/file0"));
+    assert(!md_inode_unlink(s,-1,"/b/file0",0));
+    assert(!md_inode_fstat(s,fd[0],&st) && !st.st_nlink && st.st_ino==ino[0]);
+    assert(!md_inode_link(s,-1,"/b/file2",-1,"/alias",0));
+    assert(!md_inode_fstat(s,fd[2],&st) && st.st_nlink==2 && st.st_ino==ino[2]);
+    for (unsigned i=0;i<COUNT;++i) assert(!close(fd[i]));
+    assert(!md_inode_operation_window_end(s));
+    audit(s); md_inode_store_close(s);
+    puts("PASS retained descriptor paths survive eviction, FD reuse, ancestor rename, unlink and promotion");
+}
 static int reject_batch(void *context,const void *data,size_t size) {
     int fd=*(int *)context;
     assert(data && size>48 && lseek(fd,0,SEEK_CUR)==0);
@@ -698,6 +734,7 @@ int main(int argc,char **argv) {
     test_format(store,sizeof(store),"%s/queries",argv[1]); native_queries(store);
     test_format(store,sizeof(store),"%s/links",argv[1]); link_pins(store);
     test_format(store,sizeof(store),"%s/retained",argv[1]); retained_open(store);
+    test_format(store,sizeof(store),"%s/set",argv[1]); retained_set(store);
     test_format(store,sizeof(store),"%s/cursors",argv[1]); native_cursors(store);
     test_format(store,sizeof(store),"%s/promotion",argv[1]); promotion(store);
     test_format(store,sizeof(store),"%s/limits",argv[1]); limits(store);

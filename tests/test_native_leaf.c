@@ -48,12 +48,13 @@ int __wrap_mknodat(int directory,const char *name,mode_t mode,dev_t device) {
     if (mknod_error) { errno=mknod_error; return -1; }
     return __real_mknodat(directory,name,mode,device);
 }
-static unsigned leaf_stats;
+static unsigned leaf_stats,parent_stats;
 static int replacement_directory=-1;
 int __real_fstatat(int,const char *,struct stat *,int);
 int __wrap_fstatat(int fd,const char *path,struct stat *st,int flags) {
     const char *name=strrchr(path,'/');
     if (!strcmp(name ? name+1 : path,"stat-observed")) ++leaf_stats;
+    if (!strcmp(name ? name+1 : path,"siblings")) ++parent_stats;
     int result=__real_fstatat(fd,path,st,flags);
     if (!result && replacement_directory>=0 && !strcmp(name ? name+1 : path,"stat-race")) {
         assert(!renameat(replacement_directory,"race-replacement",replacement_directory,"stat-race"));
@@ -75,6 +76,22 @@ ssize_t __wrap_fgetxattr(int fd,const char *name,void *value,size_t size) {
 ssize_t __real_getxattr(const char *,const char *,void *,size_t);
 ssize_t __wrap_getxattr(const char *path,const char *name,void *value,size_t size) {
     ++gets; return __real_getxattr(path,name,value,size);
+}
+static int lists,list_error,hide_names;
+ssize_t __real_listxattr(const char *,char *,size_t);
+ssize_t __wrap_listxattr(const char *path,char *names,size_t size) {
+    ++lists;
+    if (list_error) { errno=list_error; return -1; }
+    return hide_names ? 0 : __real_listxattr(path,names,size);
+}
+static int time_error,empty_times,path_times;
+int __real_utimensat(int,const char *,const struct timespec *,int);
+int __wrap_utimensat(int fd,const char *path,const struct timespec *times,int flags) {
+    if (flags&AT_EMPTY_PATH) {
+        ++empty_times;
+        if (time_error) { errno=time_error; return -1; }
+    } else ++path_times;
+    return __real_utimensat(fd,path,times,flags);
 }
 int __real_fsetxattr(int,const char *,const void *,size_t,int);
 int __wrap_fsetxattr(int fd,const char *name,const void *value,size_t size,int flags) {
@@ -760,12 +777,27 @@ static void stat_observation(struct md_inode_store *s,int dir,const char *path) 
     assert(!ftruncate(replacement,99));
     assert(!md_inode_stat(s,dir,"stat-observed",0,&st) && st.st_size==99 && st.st_ino!=first.st_ino && st.st_uid==0);
     assert(!md_inode_stat(s,dir,"stat-old",0,&st) && st.st_ino==first.st_ino && st.st_uid==42);
+    int pin=md_inode_open(s,dir,"stat-old",O_PATH,0); assert(pin>=0);
+    touch.directory[0]=pin; touch.path[0]=NULL;
+    touch.attributes.nanos[0]=UTIME_OMIT; touch.attributes.nanos[1]=123456789;
+    empty_times=path_times=0; time_error=EPERM;
+    assert(md_inode_metadata(s,&touch)==-EPERM && empty_times==1 && path_times==0);
+    assert(!md_inode_fstat(s,fd,&st) && st.st_mtime==456);
+    time_error=EINVAL;
+    assert(!md_inode_metadata(s,&touch) && empty_times==2 && path_times==1);
+    time_error=0;
+    assert(!md_inode_fstat(s,fd,&st) && st.st_atime==123 && st.st_mtime==789 && st.st_mtim.tv_nsec==123456789);
+    assert(!md_inode_fstat(s,replacement,&st) && st.st_mtime!=789);
+    assert(!close(pin));
     assert(!md_inode_link(writer,dir,"stat-observed",dir,"stat-alias",0));
     assert(!md_inode_stat(s,dir,"stat-observed",0,&st) && st.st_nlink==2 && st.st_size==99);
     assert(!md_inode_unlink(writer,dir,"stat-observed",0));
     assert(md_inode_stat(s,dir,"stat-observed",0,&st)==-ENOENT);
     assert(!md_inode_unlink(writer,dir,"stat-alias",0));
     assert(!md_inode_unlink(writer,dir,"stat-old",0) && !md_inode_unlink(writer,dir,"stat-link",0));
+    touch.directory[0]=fd; touch.attributes.seconds[1]=987;
+    assert(!md_inode_metadata(s,&touch) && empty_times==3);
+    assert(!md_inode_fstat(s,fd,&st) && !st.st_nlink && st.st_mtime==987);
     close(replacement); close(fd); md_inode_store_close(writer);
     puts("PASS stat observation: one leaf lookup, fresh data and foreign metadata/rename/replacement/promotion, symlinks and search permission");
 }
@@ -785,6 +817,92 @@ static void stat_replacement(struct md_inode_store *s,int dir) {
     close(original); close(replacement);
     puts("PASS native metadata race: unpinned lookup rejects replacement between stat and private-attribute capture");
 }
+static void sibling_paths(struct md_inode_store *s,int dir) {
+    assert(!md_inode_mkdir(s,dir,"siblings",0755));
+    int a=md_inode_create(s,dir,"siblings/a",0644);
+    int b=md_inode_create(s,dir,"siblings/b",0600);
+    assert(a>=0 && b>=0 && !ftruncate(b,7));
+    struct md_inode_store *reader;
+    assert(!md_inode_store_reconnect(s->lifetime,&reader)); reader->identity=s->identity;
+    assert(!md_inode_operation_window_begin(reader));
+    struct stat first,second;
+    parent_stats=0;
+    assert(!md_inode_fstat(reader,a,&first) && parent_stats>0);
+    parent_stats=0;
+    assert(!md_inode_fstat(reader,b,&second) && !parent_stats);
+    assert(second.st_ino!=first.st_ino && second.st_size==7 && (second.st_mode&07777)==0600);
+    assert(!md_inode_operation_window_end(reader));
+    assert(!md_inode_rename(s,dir,"siblings",dir,"moved",0));
+    assert(!md_inode_mkdir(s,dir,"siblings",0755));
+    struct md_fs_request q={.operation=MD_FS_CHOWN,.directory={dir,-1},.path={"siblings"},
+        .attributes={.uid=1001,.gid=1001}};
+    assert(!md_inode_metadata(s,&q));
+    int c=md_inode_create(s,dir,"siblings/c",0644); assert(c>=0);
+    q.path[0]="siblings/c"; assert(!md_inode_metadata(s,&q));
+    assert(!md_inode_operation_window_begin(reader));
+    assert(!md_inode_fstat(reader,c,&second) && second.st_uid==1001);
+    assert(!md_inode_fstat(reader,b,&second) && second.st_uid==first.st_uid && second.st_size==7);
+    assert(!md_inode_operation_window_end(reader)); md_inode_store_close(reader);
+    assert(!close(a) && !close(b) && !close(c));
+    assert(!md_inode_unlink(s,dir,"moved/a",0) && !md_inode_unlink(s,dir,"moved/b",0));
+    assert(!md_inode_unlink(s,dir,"siblings/c",0));
+    assert(!md_inode_unlink(s,dir,"moved",AT_REMOVEDIR) && !md_inode_unlink(s,dir,"siblings",AT_REMOVEDIR));
+    puts("PASS sibling descriptors share parent validation only under one gate and follow peer replacement");
+}
+static void listed_controls(struct md_inode_store *s,int dir) {
+    int fd=md_inode_create(s,dir,"list",0644); assert(fd>=0 && native_node(s,fd));
+    struct mdi_node node;
+    char names[1024];
+    assert(!mdi_begin(s,0) && !mdi_fd(s,fd,&node));
+    gets=lists=0;
+    assert(!mdi_xattr_names(s,&node,NULL,0,0) && !gets && lists==1);
+    assert(!mdi_finish(s,0));
+    const char *keys[]={"user.overlay.whiteout","user.overlay.opaque","trusted.overlay.whiteout","trusted.overlay.opaque"};
+    struct md_fs_request q={.operation=MD_FS_XATTR_OBJECT,.directory={fd,-1},
+        .mode=MD_FS_XATTR_SET,.value="y",.value_size=1,.capacity=1};
+    struct md_fs_result result;
+    for (unsigned i=0;i<4;++i) {
+        q.path[1]=keys[i]; md_inode_xattr(s,&q,&result,NULL); assert(!result.error);
+    }
+    assert(!fsetxattr(fd,"user.shroot.overlay.12","x",1,0));
+    assert(!fsetxattr(fd,"user.visible","x",1,0));
+    assert(!mdi_begin(s,0) && !mdi_fd(s,fd,&node) && node.native);
+    list_error=EACCES;
+    assert(mdi_xattr_names(s,&node,names,sizeof(names),0)==-EACCES);
+    list_error=0; hide_names=1;
+    assert(!mdi_xattr_names(s,&node,names,sizeof(names),0));
+    assert(mdi_xattr_get(s,&node,keys[0],names,sizeof(names))==1 && names[0]=='y');
+    ssize_t backup=mdi_xattr_names(s,&node,names,sizeof(names),1);
+    assert(backup>0 && contains(names,backup,keys[0]) && contains(names,backup,keys[3]));
+    hide_names=0;
+    const struct md_identity *saved=s->identity;
+    struct md_identity user=md_identity_new(1000,1000);
+    for (int pass=0;pass<3;++pass) {
+        int internal=pass==2;
+        s->identity=pass ? &user : saved;
+        ssize_t size=mdi_xattr_names(s,&node,NULL,0,internal);
+        assert(size>0 && (size_t)size<sizeof(names));
+        assert(mdi_xattr_names(s,&node,names,size-1,internal)==-ERANGE);
+        assert(mdi_xattr_names(s,&node,names,size,internal)==size && contains(names,size,"user.visible"));
+        assert(!contains(names,size,"user.shroot.overlay.12") && !contains(names,size,"user.shroot.overlay.1"));
+        for (unsigned i=0;i<4;++i) assert(contains(names,size,keys[i])==(i<2 || pass!=1));
+    }
+    s->identity=saved; md_identity_release(&user);
+    assert(!mdi_finish(s,0));
+    char key[200]; memset(key,'x',sizeof(key)); memcpy(key,"user.",5); key[sizeof(key)-1]=0;
+    assert(!fsetxattr(fd,key,"y",1,0));
+    assert(!mdi_begin(s,0) && !mdi_fd(s,fd,&node));
+    ssize_t n=mdi_xattr_names(s,&node,names,sizeof(names),0);
+    assert(n>256 && contains(names,n,key) && contains(names,n,keys[3]));
+    assert(!mdi_finish(s,0));
+    q.path[1]=keys[1]; q.mode=MD_FS_XATTR_REMOVE; q.value=NULL; q.value_size=q.capacity=0;
+    md_inode_xattr(s,&q,&result,NULL); assert(!result.error);
+    assert(!mdi_begin(s,0) && !mdi_fd(s,fd,&node));
+    n=mdi_xattr_names(s,&node,names,sizeof(names),0);
+    assert(n>0 && !contains(names,n,keys[1]) && contains(names,n,keys[0]));
+    assert(!mdi_finish(s,0) && !close(fd) && !md_inode_unlink(s,dir,"list",0));
+    puts("PASS native xattr listing, control visibility, large lists, removal and backup");
+}
 static void hybrid(const char *path) {
     struct md_inode_store *s; assert(!md_inode_store_open(path,1,&s));
     struct md_identity ids=md_identity_new(0,0); s->identity=&ids;
@@ -792,6 +910,8 @@ static void hybrid(const char *path) {
     assert(!md_inode_mkdir(s,-1,"work",0755));
     int dir=md_inode_open(s,-1,"work",O_RDONLY|O_DIRECTORY,0); assert(dir>=0);
     stat_observation(s,dir,path);
+    sibling_paths(s,dir);
+    listed_controls(s,dir);
     stat_replacement(s,dir);
     stable_source(s,dir);
     int managed=md_inode_create(s,dir,"trusted-metadata",0644); assert(managed>=0 && native_node(s,managed));

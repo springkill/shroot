@@ -13,18 +13,20 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
-static const char *const controls[]={"user.overlay.whiteout","user.overlay.opaque",
-    "trusted.overlay.whiteout","trusted.overlay.opaque"};
+static const struct { const char *logical,*physical; } controls[]={
+    {"user.overlay.whiteout","user.shroot.overlay.1"},
+    {"user.overlay.opaque","user.shroot.overlay.2"},
+    {"trusted.overlay.whiteout","user.shroot.overlay.3"},
+    {"trusted.overlay.opaque","user.shroot.overlay.4"}
+};
+enum { CONTROL_COUNT=sizeof(controls)/sizeof(*controls) };
 int mdi_overlay_attribute(const char *name) {
-    for (unsigned i=0;i<sizeof(controls)/sizeof(*controls);++i)
-        if (!strcmp(name,controls[i])) return (int)i+1;
+    for (unsigned i=0;i<CONTROL_COUNT;++i)
+        if (!strcmp(name,controls[i].logical)) return (int)i+1;
     return 0;
 }
 int mdi_overlay_private_attribute(const char *name) {
     return !strncmp(name,"user.overlay.",13) || !strncmp(name,"trusted.overlay.",16);
-}
-static void native_control(int key,char name[32]) {
-    snprintf(name,32,"user.shroot.overlay.%d",key);
 }
 int mdi_xattr_virtual(const char *name) {
     return mdi_overlay_attribute(name) || !strncmp(name,"trusted.",8)
@@ -50,10 +52,10 @@ static int detached_key(struct md_inode_store *s,const struct mdi_node *node,cha
 }
 static ssize_t virtual_get(struct md_inode_store *s,const struct mdi_node *node,const char *attribute,void *out,size_t capacity) {
     char identity[33];
-    if (node->native && mdi_overlay_attribute(attribute)) {
-        int key=mdi_overlay_attribute(attribute);
-        if (!key) return -ENODATA;
-        char name[32],path[NAME_MAX+96]; native_control(key,name);
+    int key=mdi_overlay_attribute(attribute);
+    if (node->native && key) {
+        const char *name=controls[key-1].physical;
+        char path[NAME_MAX+96];
         int r=mdi_backing_path(s,node,path,sizeof(path));
         if (r) return r;
         ssize_t n=node->descriptor ? getxattr(path,name,out,capacity) : lgetxattr(path,name,out,capacity);
@@ -85,7 +87,8 @@ int mdi_xattr_virtual_set(struct md_inode_store *s,const struct mdi_node *node,
     int key=mdi_overlay_attribute(name);
     if (!mdi_xattr_virtual(name) || strlen(name)>255 || size>MD_FS_VALUE_MAX || (!value && size)) return -EINVAL;
     if (node->native && key) {
-        char attribute[32],path[NAME_MAX+96]; native_control(key,attribute);
+        const char *attribute=controls[key-1].physical;
+        char path[NAME_MAX+96];
         int r=mdi_backing_path(s,node,path,sizeof(path));
         if (r) return r;
         r=node->descriptor ? (value ? setxattr(path,attribute,value,size,0) : removexattr(path,attribute))
@@ -109,15 +112,24 @@ int mdi_xattr_virtual_set(struct md_inode_store *s,const struct mdi_node *node,
 int mdi_xattr_host_private(const char *name) {
     return !strcmp(name,"security.selinux") || mdi_native_private_attribute(name);
 }
-ssize_t mdi_xattr_native_names(const char *path,int follow,char **out) {
+/* Guest lists translate only the control names returned by this kernel list.
+ * Never use a missing name as proof for GET, copy, promotion or backup. */
+static ssize_t native_names(const char *path,int follow,char **out,char *local,size_t capacity,unsigned *listed) {
     *out=NULL;
-    ssize_t size=follow ? listxattr(path,NULL,0) : llistxattr(path,NULL,0);
+    char *names=local;
+    ssize_t size=follow ? listxattr(path,names,capacity) : llistxattr(path,names,capacity);
+    if (size<0 && capacity && errno==ERANGE) {
+        capacity=0;
+        size=follow ? listxattr(path,NULL,0) : llistxattr(path,NULL,0);
+    }
     if (size<0) return -errno;
     if (size>MD_FS_VALUE_MAX) return -E2BIG;
     if (!size) return 0;
-    char *names=malloc((size_t)size);
-    if (!names) return -ENOMEM;
-    size=follow ? listxattr(path,names,(size_t)size) : llistxattr(path,names,(size_t)size);
+    if ((size_t)size>capacity) {
+        names=malloc((size_t)size);
+        if (!names) return -ENOMEM;
+        size=follow ? listxattr(path,names,(size_t)size) : llistxattr(path,names,(size_t)size);
+    }
     int error=size<0 ? -errno : 0;
     size_t length=0;
     for (size_t at=0;!error && at<(size_t)size;) {
@@ -125,11 +137,17 @@ ssize_t mdi_xattr_native_names(const char *path,int follow,char **out) {
         if (n==(size_t)size-at) { error=-EIO; break; }
         if (!mdi_xattr_host_private(names+at)) {
             memmove(names+length,names+at,n+1); length+=n+1;
+        } else if (listed) {
+            for (unsigned i=0;i<CONTROL_COUNT;++i)
+                if (!strcmp(names+at,controls[i].physical)) *listed|=1U<<i;
         }
         at+=n+1;
     }
-    if (error) { free(names); return error; }
+    if (error) { if (names!=local) free(names); return error; }
     *out=names; return (ssize_t)length;
+}
+ssize_t mdi_xattr_native_names(const char *path,int follow,char **out) {
+    return native_names(path,follow,out,NULL,0,NULL);
 }
 ssize_t mdi_xattr_get(struct md_inode_store *s,const struct mdi_node *node,
         const char *name,void *out,size_t capacity) {
@@ -149,15 +167,16 @@ ssize_t mdi_xattr_get(struct md_inode_store *s,const struct mdi_node *node,
 int mdi_xattr_virtual_copy(struct md_inode_store *target,const struct mdi_node *to,
         struct md_inode_store *source,const struct mdi_node *from) {
     if (from->native) {
-        for (int key=1;key<=4;++key) {
-            ssize_t n=virtual_get(source,from,controls[key-1],NULL,0);
+        for (unsigned i=0;i<CONTROL_COUNT;++i) {
+            const char *name=controls[i].logical;
+            ssize_t n=virtual_get(source,from,name,NULL,0);
             if (n==-ENODATA) continue;
             if (n<0) return (int)n;
             void *value=malloc(n ? (size_t)n : 1);
             if (!value) return -ENOMEM;
-            ssize_t got=virtual_get(source,from,controls[key-1],value,n ? (size_t)n : 1);
+            ssize_t got=virtual_get(source,from,name,value,n ? (size_t)n : 1);
             int r=got!=n ? (got<0 ? (int)got : -ESTALE)
-                : mdi_xattr_virtual_set(target,to,controls[key-1],value,(size_t)n);
+                : mdi_xattr_virtual_set(target,to,name,value,(size_t)n);
             free(value); if (r) return r;
         }
         return 0;
@@ -220,15 +239,17 @@ ssize_t mdi_xattr_names(struct md_inode_store *s,const struct mdi_node *node,
         if (sqlite3_column_int(q,1) && visible(s,name,internal)) r=append(out,capacity,&length,name);
     }
     sqlite3_finalize(q);
-    if (!r && node->native) for (int key=1;key<=4;++key) {
-        ssize_t n=virtual_get(s,node,controls[key-1],NULL,0);
-        if (n>=0) present|=1U<<(key-1);
+    if (!r && node->native && internal) for (unsigned i=0;i<CONTROL_COUNT;++i) {
+        ssize_t n=virtual_get(s,node,controls[i].logical,NULL,0);
+        if (n>=0) present|=1U<<i;
         else if (n!=-ENODATA) { r=(int)n; break; }
     }
     char target[NAME_MAX+96]; if (!r) r=mdi_backing_path(s,node,target,sizeof(target));
-    char *names=NULL;
-    ssize_t bytes=r ? 0 : mdi_xattr_native_names(target,!!node->descriptor,&names);
+    char local[256],*names=NULL;
+    ssize_t bytes=r ? 0 : native_names(target,!!node->descriptor,&names,local,sizeof(local),
+        node->native && !internal ? &present : NULL);
     if (bytes<0) r=(int)bytes;
+    replaced|=present;
     for (size_t at=0;!r && at<(size_t)bytes;) {
         const char *name=names+at; size_t n=strnlen(name,(size_t)bytes-at);
         if (n==(size_t)bytes-at) { r=-EIO; break; }
@@ -237,9 +258,10 @@ ssize_t mdi_xattr_names(struct md_inode_store *s,const struct mdi_node *node,
         if ((!key || !(replaced&(1U<<(key-1)))) && strncmp(name,"trusted.",8)
                 && visible(s,name,internal)) r=append(out,capacity,&length,name);
     }
-    free(names);
-    for (unsigned i=0;!r && i<4;++i)
-        if ((present&(1U<<i)) && visible(s,controls[i],internal)) r=append(out,capacity,&length,controls[i]);
+    if (names!=local) free(names);
+    for (unsigned i=0;!r && i<CONTROL_COUNT;++i)
+        if ((present&(1U<<i)) && visible(s,controls[i].logical,internal))
+            r=append(out,capacity,&length,controls[i].logical);
     return r ? r : (ssize_t)length;
 }
 void md_inode_xattr_origin(struct md_inode_store *s,const struct md_fs_request *q,

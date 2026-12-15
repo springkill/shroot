@@ -372,10 +372,13 @@ remembers the parent observed by walks, lookups and native births, keyed by
 device and inode. A matching backing path and a fresh `fstatat` of the parent
 allow a deep walk to resolve its final component without retracing the chain.
 Descriptor resolution normally obtains the current backing path through
-`/proc`. During an uninterrupted operation window the most recent native open
-or committed birth can supply that path and parent for a matching live FD.
-Local renames and removals, cache replacement, promotion and release of the
-store gate retire that shortcut. The store retains no borrowed FD number.
+`/proc`. During an uninterrupted operation window a native open, committed
+birth or validated descriptor lookup can supply the path and parent for a
+matching live FD. Other descriptors whose current proc path identifies the
+same parent may reuse that directory identity under the same gate. Each
+descriptor still supplies its own fresh stat and metadata. Local renames and
+removals, cache replacement, promotion and release of the store gate retire
+these shortcuts. The store retains no borrowed FD number.
 
 Each operation reads the entry's current attributes and record. Checks of
 mode and ownership, including timestamp changes, can reuse that observation
@@ -423,12 +426,17 @@ becomes inert, so subsequent stat again avoids xattr lookup. Missing or malforme
 selected metadata fails explicitly. This requires usable native user xattrs before
 enabling leaf creation in a store; capability denial must not be inferred away.
 
-Metadata operations use the retained FD, with its proc magic link for O_PATH,
-including after rename/unlink. They never reopen the former guest pathname.
+Metadata operations use the retained FD, including after rename/unlink.
+Regular file timestamps use `utimensat(AT_EMPTY_PATH)` directly on the FD,
+including O_PATH. Unsupported operations use its proc magic link. Host
+permission errors propagate. Neither path reopens the former guest pathname.
 Common records are read once into a bounded local buffer; larger ACL records
 use a heap buffer after a size query. Every read validates the complete record,
 and no native-leaf metadata or permission result is retained between operations.
-The shared xattr boundary hides physical `user.shroot.` markers. Same-named
+The shared xattr boundary hides physical `user.shroot.` markers. Guest lists
+translate the four exact native overlay markers returned by the host list
+and apply the view and caller visibility rules. The list is never evidence
+of absence for a value read, promotion, copy or internal backup. Same-named
 guest attributes have independent catalogue custody; writing one promotes a
 named native leaf. An already unlinked native leaf uses `detached_xattrs` keyed
 by a random private inode marker, without recreating a name or overwriting its
