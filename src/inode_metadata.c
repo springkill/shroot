@@ -292,7 +292,9 @@ int md_inode_metadata(struct md_inode_store *s, const struct md_fs_request *q) {
     if (owner_change && node.kind==S_IFDIR && (node.native || !node.root_leaves))
         r=mdi_leaf_pin_children(s,&node);
     if (!r && owner_change && node.native && node.kind==S_IFLNK) r=mdi_leaf_promote(s,&node);
-    if (!r && !node.native) r=mdi_write(s);
+    if (!r && !node.native)
+        r=q->operation==MD_FS_UTIMENS && !s->overlay && !node.shared
+            ? mdi_backing_write(s) : mdi_write(s);
     if (!r) r=mdi_overlay_setattr(s,&node,q);
     uint32_t uid = st.st_uid, gid = st.st_gid;
     mode_t mode = st.st_mode & 07777;

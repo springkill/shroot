@@ -130,12 +130,15 @@ static int watch_writes(struct md_inode_store *s) {
     if (active<0) return active;
     s->recording=active; return 0;
 }
-int mdi_write(struct md_inode_store *s) {
+static int admit_write(struct md_inode_store *s,int backing_only) {
     if (mdi_readonly(s)) return -EROFS;
     if (s->write_transaction) return 0;
     if (!s->locked || s->read_depth!=1) return -EDEADLK;
-    mdi_directory_checks_reset(s);
     int r=watch_writes(s);
+    /* Registration takes this same gate. An unwatched backing update
+     * needs no catalogue transaction or directory cache invalidation. */
+    if (!r && backing_only && !s->recording) return 0;
+    mdi_directory_checks_reset(s);
     if (!r && sqlite3_get_autocommit(s->db)) r=transaction(s,MDI_BEGIN_WRITE);
     if (!r) {
         s->write_transaction=1; s->read_depth=0;
@@ -143,6 +146,8 @@ int mdi_write(struct md_inode_store *s) {
     }
     return r;
 }
+int mdi_write(struct md_inode_store *s) { return admit_write(s,0); }
+int mdi_backing_write(struct md_inode_store *s) { return admit_write(s,1); }
 static void begin_read(struct md_inode_store *s) {
     s->recording=0; s->event_sequence=0; s->read_depth=1;
     s->operation_changes=sqlite3_total_changes64(s->db);
@@ -357,6 +362,9 @@ int mdi_query_acquire(struct md_inode_store *s, enum mdi_query slot, sqlite3_stm
         [MDI_DENTRY_MOVE] = "UPDATE OR REPLACE dentry_paths SET parent=?1,name=?2,"
             "cookie=(SELECT cookie FROM names WHERE parent=?1 AND name=?2) WHERE id=?3",
         [MDI_ACL] = "SELECT value FROM inode_acls WHERE object=?1 AND type=?2",
+        [MDI_CAP_READ] = "SELECT value FROM file_capabilities WHERE object=?1",
+        [MDI_CAP_SET] = "INSERT OR REPLACE INTO file_capabilities VALUES(?1,?2)",
+        [MDI_CAP_CLEAR] = "DELETE FROM file_capabilities WHERE object=?1",
         [MDI_OVERLAY_LINK] = "SELECT upper,lower FROM overlay_links WHERE object=?1",
         [MDI_OVERLAY_NATIVE_NAME] = "SELECT 1 FROM overlay_links l JOIN objects u ON u.object=l.upper "
             "WHERE l.object=?1 AND u.backing=?2 AND u.source=0 "

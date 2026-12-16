@@ -291,7 +291,7 @@ static enum md_entry_outcome invoke_identified(struct md_entry_client *client,lo
     call->continuation[CONT_CHANNEL]=0;
     struct md_entry_channel *c=(void *)client->opaque[MD_ENTRY_CLIENT_CHANNEL];
     enum md_entry_outcome outcome=MD_ENTRY_DECLINED;
-    int admitted=0;
+    int admitted=0,regular_route=0;
     if (c && !atomic_load_explicit(&c->enabled,memory_order_acquire)) goto kernel;
     if (!c) {
         uintptr_t registration=__atomic_load_n(&md_cooperative_registration,__ATOMIC_ACQUIRE);
@@ -351,6 +351,8 @@ static enum md_entry_outcome invoke_identified(struct md_entry_client *client,lo
          * and unconditional errors from our own interception contract. */
         uint32_t decision;
         if (original_route(c,call,&decision)) goto kernel;
+        regular_route=decision==(SECCOMP_RET_TRACE|MD_INTERCEPT_PROC)
+            || decision==(SECCOMP_RET_TRACE|MD_INTERCEPT_NATIVE);
         if (decision==SECCOMP_RET_ALLOW) {
             if (c->route_statistics) atomic_fetch_add_explicit(&c->local_native,1,memory_order_relaxed);
             outcome=tid>0 ? admitted_kernel_call(c,call) : kernel_call(call); goto done;
@@ -457,6 +459,15 @@ classified:
     if (!atomic_load_explicit(&c->enabled,memory_order_acquire)
             || (available!=MD_ENTRY_IDLE && available!=MD_ENTRY_RETIRING)
             || c->sequence==UINT64_MAX) goto done;
+    if (regular_route && tid>0 && md_fd_view_payload(&c->descriptor,call->number,call->args)
+            && (atomic_load_explicit(&c->routes.flags,memory_order_acquire)&MD_ROUTE_ADMITTED_KERNEL)
+            && resident_client(client)) {
+        /* A numeric selector can outlive a proc descriptor. Policy has
+         * admitted the original SVC and the kernel owns the entire effect. */
+        if (c->route_statistics) atomic_fetch_add_explicit(&c->local_native,1,memory_order_relaxed);
+        call->effect=native_effect;
+        return finish(client,call,MD_ENTRY_NATIVE_CALL);
+    }
     enum md_fd_view_route fd_route=tid>0 ? local_fd_mutation(c,call) : MD_FD_VIA_OWNER;
     if (fd_route==MD_FD_VIA_OWNER && tid>0 && call->number==SYS_close && (int)call->args[0]>=0
             && available==MD_ENTRY_IDLE && (atomic_load_explicit(&c->routes.flags,memory_order_acquire)&MD_ROUTE_ADMITTED_KERNEL)
