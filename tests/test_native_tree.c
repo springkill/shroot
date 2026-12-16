@@ -329,6 +329,60 @@ static int protected_plan(struct md_inode_store *s,const char *name,struct md_in
     assert(fd>=0 && !close(pin));
     return fd;
 }
+static void catalogue_attributes(const char *path) {
+    struct md_inode_store *s=open_store(path,1),*peer=open_store(path,0);
+    struct md_identity root=md_identity_new(0,0),other=md_identity_new(1000,1000);
+    s->identity=peer->identity=&root;
+    struct md_inode_birth *birth=NULL;
+    int fd=protected_plan(s,"/attributes",&birth,0);
+    assert(!md_inode_birth_commit(&birth) && !change_mode(s,fd,NULL,0644));
+    assert(!native(s,"/attributes"));
+    struct md_inode_statistics stats={0}; md_inode_measure(s,&stats);
+    struct md_fs_request times={.operation=MD_FS_UTIMENS,.directory={fd,-1},
+        .attributes={.seconds={0,1700000000},.nanos={UTIME_OMIT,1234}}};
+    s->identity=&other;
+    assert(md_inode_metadata(s,&times)==-EPERM);
+    s->identity=&root;
+    assert(!md_inode_read_scope_begin(s));
+    assert(md_inode_metadata(s,&times)==-EDEADLK);
+    assert(!md_inode_read_scope_end(s));
+    assert(!md_inode_metadata(s,&times));
+    struct stat st=attributes(peer,"/attributes",0);
+    assert(st.st_mtim.tv_sec==1700000000 && st.st_mtim.tv_nsec==1234);
+    times.path[0]="/attributes"; times.directory[0]=-1;
+    times.attributes.nanos[1]=1235;
+    assert(!md_inode_metadata(s,&times) && !stats.write_admissions);
+    assert(!md_inode_fstat_origin(peer,fd,&st,1) && st.st_mtim.tv_nsec==1235);
+    int watch=md_inode_watch_create(peer,IN_NONBLOCK);
+    assert(watch>=0 && md_inode_watch_add(peer,watch,fd,IN_ATTRIB)>0);
+    times.attributes.nanos[1]=1236;
+    assert(!md_inode_metadata(s,&times) && stats.write_admissions==1);
+    union { struct inotify_event align; char data[4096]; } events;
+    ssize_t n=md_inode_watch_read(peer,watch,events.data,sizeof(events.data),NULL,NULL);
+    assert(n>=(ssize_t)sizeof(events.align) && events.align.mask==IN_ATTRIB);
+    assert(!close(watch));
+    md_inode_store_close(peer);
+    struct md_fs_request cap={.operation=MD_FS_SETCAP,.directory={fd,-1},.capacity=20};
+    uint32_t value[5]={0x02000001,1,0,0,0},data[5];
+    for (unsigned i=0;i<3;++i) {
+        value[1]=1u<<i;
+        memcpy(cap.attributes.capability,value,sizeof(value));
+        cap.operation=MD_FS_SETCAP;
+        assert(!md_inode_capability(s,&cap,NULL,0));
+        cap.operation=MD_FS_GETCAP;
+        assert(md_inode_capability(s,&cap,data,sizeof(data))==(int)sizeof(data));
+        assert(!memcmp(data,value,sizeof(data)));
+        if (i==1) {
+            cap.operation=MD_FS_REMOVECAP;
+            assert(!md_inode_capability(s,&cap,NULL,0));
+        } else owner(s,"/attributes",0,0,0);
+        cap.operation=MD_FS_GETCAP;
+        assert(md_inode_capability(s,&cap,data,sizeof(data))==-ENODATA);
+    }
+    assert(!close(fd));
+    audit(s); md_inode_store_close(s);
+    puts("PASS private catalogue times, peer watch registration and repeated capability changes");
+}
 static void reserved_births(const char *path) {
     struct md_inode_store *s=open_store(path,1);
     struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000);
@@ -1027,6 +1081,7 @@ int main(int argc,char **argv) {
     test_format(store,sizeof(store),"%s/descriptors",argv[1]); descriptors(store);
     test_format(store,sizeof(store),"%s/births",argv[1]); births(store);
     test_format(store,sizeof(store),"%s/reserved",argv[1]); reserved_births(store);
+    test_format(store,sizeof(store),"%s/attributes",argv[1]); catalogue_attributes(store);
     test_format(store,sizeof(store),"%s/queries",argv[1]); native_queries(store);
     test_format(store,sizeof(store),"%s/links",argv[1]); link_pins(store);
     test_format(store,sizeof(store),"%s/retained",argv[1]); retained_open(store);

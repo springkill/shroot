@@ -463,6 +463,12 @@ ACL updates and capability removal.
 Regular file timestamps use `utimensat(AT_EMPTY_PATH)` directly on the FD,
 including O_PATH. Unsupported operations use its proc magic link. Host
 permission errors propagate. Neither path reopens the former guest pathname.
+Private catalogue timestamps live on the backing. Write admission still
+checks the store gate, read-only state and nesting. When no watcher is
+registered, a timestamp change needs no SQL transaction. Shared sources,
+overlay changes and watched updates retain their transactional path.
+Capability reads, replacements and removals reuse connection-local statements
+with fresh bindings, including removal on a same-owner chown.
 Common records are read once into a bounded local buffer; larger ACL records
 use a heap buffer after a size query. Every read validates the complete record,
 and no native-leaf metadata or permission result is retained between operations.

@@ -50,7 +50,7 @@ enum mdi_query { MDI_NODE, MDI_FD, MDI_LOOKUP, MDI_DIRECTORY_NAME, MDI_READDIR,
     MDI_EVENT_END, MDI_EVENT_SCAN, MDI_EVENT_BIRTH, MDI_EVENT_NAMES, MDI_BACKING_OBJECT, MDI_FILE_PATH, MDI_ACL,
     MDI_OVERLAY_LINK, MDI_OVERLAY_NATIVE_NAME, MDI_DATA_VERSION, MDI_ADD_NAME, MDI_DELETE_NAME, MDI_REPARENT,
     MDI_EMPTY, MDI_CREATE_OBJECT, MDI_METADATA, MDI_RESERVE_FIRST, MDI_RESERVE_ADD, MDI_RESERVE_TAKE,
-    MDI_LINK_TARGET, MDI_LINK_TARGET_ADD,
+    MDI_LINK_TARGET, MDI_LINK_TARGET_ADD, MDI_CAP_READ, MDI_CAP_SET, MDI_CAP_CLEAR,
     MDI_DENTRY_CAPTURE, MDI_DENTRY_PATH, MDI_DENTRY_BIRTH, MDI_DENTRY_MOVE,
     MDI_SUPER_READONLY, MDI_OVERLAY_READONLY,
     MDI_PUBLICATION_ADD, MDI_PUBLICATION_CLEAR, MDI_PUBLICATION_PARENTS,
@@ -279,6 +279,7 @@ int mdi_runtime_begin(struct md_inode_store *);
 /* Promote the sole read snapshot under its already-held exclusive store gate.
  * Never releases the gate, re-resolves the pathname, or replays an operation. */
 int mdi_write(struct md_inode_store *);
+int mdi_backing_write(struct md_inode_store *);
 int mdi_prepare(struct md_inode_store *, const char *, sqlite3_stmt **);
 int mdi_query_acquire(struct md_inode_store *, enum mdi_query, sqlite3_stmt **);
 int mdi_query_release(sqlite3_stmt *, int result);

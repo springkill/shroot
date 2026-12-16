@@ -13,12 +13,11 @@ int mdi_file_capability(struct md_inode_store *s, const struct mdi_node *node,
     if (value && (!md_file_capability_valid(value, size) || node->kind != S_IFREG)) return -EINVAL;
     if (node->native) return mdi_leaf_attribute_set(s,node,1,value,value ? size : 0,node->mode);
     sqlite3_stmt *q = NULL;
-    int r = mdi_prepare(s, value ? "INSERT OR REPLACE INTO file_capabilities VALUES(?1,?2)"
-        : "DELETE FROM file_capabilities WHERE object=?1", &q);
+    int r = mdi_query_acquire(s,value ? MDI_CAP_SET : MDI_CAP_CLEAR,&q);
     if (!r) r = mdi_bind_id(q, 1, node->id);
     if (!r && value) r = mdi_sql_error(sqlite3_bind_blob(q, 2, value, (int)size, SQLITE_STATIC));
     if (!r) r = mdi_sql_error(mdi_step(s, q));
-    sqlite3_finalize(q); return r;
+    return mdi_query_release(q,r);
 }
 int md_inode_capability(struct md_inode_store *s, const struct md_fs_request *request,
         void *data, size_t capacity) {
@@ -41,7 +40,7 @@ int md_inode_capability(struct md_inode_store *s, const struct md_fs_request *re
         if (n>=0) { present=1; size=(int)n; if (!write && (!data || capacity<(size_t)n)) r=-ERANGE; }
         else if (n!=-ENODATA) r=(int)n;
     } else if (!r) {
-        r=mdi_prepare(s,"SELECT value FROM file_capabilities WHERE object=?1",&q);
+        r=mdi_query_acquire(s,MDI_CAP_READ,&q);
         if (!r) r=mdi_bind_id(q,1,node.id);
     }
     if (!r && q) {
@@ -55,7 +54,7 @@ int md_inode_capability(struct md_inode_store *s, const struct md_fs_request *re
             }
         } else if (rc != SQLITE_DONE) r = mdi_sql_failure(rc);
     }
-    sqlite3_finalize(q);
+    r=mdi_query_release(q,r);
     if (!r && !write && !present) r = -ENODATA;
     if (!r && request->operation == MD_FS_SETCAP) {
         if (present && (request->flags & XATTR_CREATE)) r = -EEXIST;
