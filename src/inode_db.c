@@ -613,7 +613,7 @@ int mdi_fstat_origin(struct md_inode_store *s, int fd, struct mdi_node *node, st
     /* The pipe is the data endpoint. Named FIFO metadata, including times,
      * belongs to its backing inode just as it does for path-based stat. */
     if (!r && S_ISFIFO(st->st_mode) && node->kind==S_IFIFO) return mdi_stat(s,node,st);
-    if (r==-EXDEV && native_leaf && S_ISREG(st->st_mode) && st->st_nlink<=1 && (st->st_mode&S_ISVTX)) {
+    if (r==-EXDEV && native_leaf && S_ISREG(st->st_mode) && st->st_nlink<=1 && mdi_native_recorded(st)) {
         /* The retained pin proves membership, not metadata. A catalogue entry
          * above takes precedence after hardlink/OCI/COW promotion. A record
          * is self-contained; a selector-less owner is inherited from the

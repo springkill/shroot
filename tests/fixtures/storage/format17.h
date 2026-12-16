@@ -149,6 +149,11 @@ static const char format17_revision7[] =
         "UPDATE objects SET rdev=0 WHERE object=OLD.object; END;"
     "UPDATE properties SET value=7 WHERE key='schema-revision';";
 
+static const char format17_revision8[] =
+    "ALTER TABLE objects ADD COLUMN root_leaves INTEGER NOT NULL DEFAULT 0 CHECK(root_leaves IN (0,1));"
+    "UPDATE objects SET root_leaves=1 WHERE kind=16384 AND (uid!=0 OR gid!=0);"
+    "UPDATE properties SET value=8 WHERE key='schema-revision';";
+
 /* SLF2, uid=42, gid=43, mode=06750, empty ACL/capability payloads. */
 static const unsigned char format17_native_metadata[] = {
     0x53,0x4c,0x46,0x32, 42,0,0,0, 43,0,0,0, 0xe8,0x0d,0,0, 0,0,0,0, 0,0,0,0
