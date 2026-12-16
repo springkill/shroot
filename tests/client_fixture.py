@@ -42,7 +42,8 @@ def archive_fixture(build, archive, *, binaries=(), timeout=30):
         for name in ("bin", "tmp", "etc"):
             entry = tarfile.TarInfo(name)
             entry.type = tarfile.DIRTYPE
-            entry.mode = 0o755
+            # The direct runner keeps the invoking user's identity.
+            entry.mode = 0o1777 if name == "tmp" else 0o755
             tar.addfile(entry)
         tar.add(build / "client-guest", arcname="bin/client-guest", filter=installed_file)
         libraries = set()
