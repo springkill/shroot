@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/xattr.h>
@@ -21,12 +22,7 @@ static int fresh_take(struct md_inode_store *s,const char id[33]) {
     }
     return 0;
 }
-static int refill(struct md_inode_store *s,mode_t kind) {
-    unsigned limit=kind==S_IFREG ? MDI_RESERVE_BATCH : MDI_DIRECTORY_RESERVE_BATCH;
-    unsigned *batch=kind==S_IFDIR ? &s->directory_reserve_batch
-        : kind==S_IFLNK ? &s->symlink_reserve_batch : &s->reserve_batch;
-    char ids[MDI_DIRECTORY_RESERVE_BATCH][33];
-    unsigned target=*batch ? *batch : MDI_RESERVE_INITIAL;
+static int provision(struct md_inode_store *s,mode_t kind,char ids[][33],unsigned target,unsigned *ready) {
     int r=0;
     unsigned count=0;
     for (;count<target && !r;++count) {
@@ -49,6 +45,16 @@ static int refill(struct md_inode_store *s,mode_t kind) {
      * Failed refills orphan only unpublished backings; exclusive maintenance
      * can collect them. */
     if (!r) r=mdi_sync(s,s->objects);
+    if (!r) *ready=count;
+    return r;
+}
+static int refill(struct md_inode_store *s,mode_t kind) {
+    unsigned limit=kind==S_IFREG ? MDI_RESERVE_BATCH : MDI_DIRECTORY_RESERVE_BATCH;
+    unsigned *batch=kind==S_IFDIR ? &s->directory_reserve_batch
+        : kind==S_IFLNK ? &s->symlink_reserve_batch : &s->reserve_batch;
+    char ids[MDI_DIRECTORY_RESERVE_BATCH][33];
+    unsigned count=0;
+    int r=provision(s,kind,ids,*batch ? *batch : MDI_RESERVE_INITIAL,&count);
     for (unsigned i=0;i<count && !r;++i) {
         sqlite3_stmt *q=NULL;
         r=mdi_query_acquire(s,MDI_RESERVE_ADD,&q);
@@ -62,6 +68,38 @@ static int refill(struct md_inode_store *s,mode_t kind) {
      * still consumes any durable inventory left by an earlier writer first. */
     if (!r) *batch=count>=limit/2 ? limit : count*2;
     return r;
+}
+/* A catalogue birth can outlive the preparing operation. These blanks are
+ * one-shot, local to the connection and absent from allocation_reserve.
+ * A crash leaves only untracked bodies for exclusive collection. */
+struct mdi_birth_reserve {
+    char ids[MDI_RESERVE_BATCH][33];
+    unsigned count,next;
+};
+int mdi_reserve_birth(struct md_inode_store *s,char id[33]) {
+    if (!s->locked || s->directory_sync_batch) return -EDEADLK;
+    if (!s->birth_reserve) s->birth_reserve=calloc(1,sizeof(*s->birth_reserve));
+    struct mdi_birth_reserve *p=s->birth_reserve;
+    if (!p) return -ENOMEM;
+    if (!p->count) {
+        int r=provision(s,S_IFREG,p->ids,p->next ? p->next : 1,&p->count);
+        if (r) return r;
+        p->next=p->count>=MDI_RESERVE_BATCH/2 ? MDI_RESERVE_BATCH : p->count*2;
+    }
+    const char *name=p->ids[p->count-1];
+    if (utimensat(s->objects,name,NULL,AT_SYMLINK_NOFOLLOW)) return -errno;
+    int pin=openat(s->objects,name,O_PATH|O_CLOEXEC|O_NOFOLLOW);
+    if (pin<0) return -errno;
+    memcpy(id,name,33);
+    --p->count;
+    return pin;
+}
+void mdi_reserve_birth_close(struct md_inode_store *s) {
+    struct mdi_birth_reserve *p=s->birth_reserve;
+    if (!p) return;
+    while (p->count) unlinkat(s->objects,p->ids[--p->count],0);
+    free(p);
+    s->birth_reserve=NULL;
 }
 static int first(struct md_inode_store *s,mode_t kind,char id[33]) {
     sqlite3_stmt *q=NULL;

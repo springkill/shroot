@@ -108,6 +108,7 @@ struct md_inode_store {
     int sync_requested;
     unsigned directory_sync_batch;
     unsigned reserve_batch, directory_reserve_batch, symlink_reserve_batch;
+    struct mdi_birth_reserve *birth_reserve;
     /* Inventory refilled by this connection; it is known to be pristine. */
     char reserve_fresh[MDI_RESERVE_FRESH][33];
     unsigned reserve_fresh_count;
@@ -261,6 +262,10 @@ int mdi_sync_batch_end(struct md_inode_store *,int result);
 /* Claims one durable, previously unpublished physical file in this transaction.
  * No live backing is recycled. The caller still syncs its final attributes. */
 int mdi_reserve_file(struct md_inode_store *, char id[33], int flags, mode_t mode);
+/* A planned open leaves the gate before it commits. Its private pin must
+ * never be offered to a second opener, even after a rollback or crash. */
+int mdi_reserve_birth(struct md_inode_store *,char id[33]);
+void mdi_reserve_birth_close(struct md_inode_store *);
 /* Claims one durable, empty, previously unpublished physical directory in this
  * transaction. Its entry is already durable, so publication needs no barrier. */
 int mdi_reserve_directory(struct md_inode_store *, char id[33]);

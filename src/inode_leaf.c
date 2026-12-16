@@ -190,6 +190,8 @@ struct md_inode_birth {
     struct mdi_dependency parent_backing;
     char stage[33],name[NAME_MAX+1];
     int catalogue,synchronous;
+    int reserved;
+    uint32_t uid,gid;
     /* Identity of the pinned body used by the open plan. */
     dev_t device; ino_t inode;
 };
@@ -211,7 +213,13 @@ int mdi_leaf_prepare_birth(struct md_inode_store *s,const struct mdi_node *paren
     struct md_inode_birth *birth=calloc(1,sizeof(*birth));
     if (!birth) return -ENOMEM;
     birth->store=md_inode_store_retain(s);
-    birth->catalogue=parent->mode<0;
+    /* An exclusively created, inaccessible staging file below a catalogue
+     * directory can start with its final backing. Later hardlinks, chmod
+     * and replacement never need to move a native body into the catalogue. */
+    birth->reserved=!mode && (flags&O_EXCL) && !parent->native && parent->mode>=0
+        && !(parent->acl_mask&MD_ACL_DEFAULT) && !s->overlay && !s->lifetime->temporary;
+    birth->catalogue=parent->mode<0 || birth->reserved;
+    birth->uid=uid; birth->gid=gid;
     birth->synchronous=!!(flags&O_DSYNC);
     birth->parent=*parent;
     birth->parent.descriptor=0;
@@ -221,14 +229,17 @@ int mdi_leaf_prepare_birth(struct md_inode_store *s,const struct mdi_node *paren
         birth->parent_backing=mdi_cache_backing(s,parent);
     }
     strcpy(birth->name,name);
-    r=mdi_random_id(birth->stage);
+    if (!birth->reserved) r=mdi_random_id(birth->stage);
     /* A catalogue body becomes a flat backing; a native leaf is staged apart. */
     int directory=r ? r : birth->catalogue ? s->objects : mdi_births(s);
     if (directory<0) { birth_release(birth); return directory; }
     struct mdi_native_owner owner;
     mdi_leaf_inherited(parent,&owner);
     int pin=-EOPNOTSUPP;
-    if (!birth->catalogue && !(parent->acl_mask&MD_ACL_DEFAULT))
+    if (birth->reserved) {
+        pin=mdi_reserve_birth(s,birth->stage);
+        if (pin<0) { birth_release(birth); return pin; }
+    } else if (!birth->catalogue && !(parent->acl_mask&MD_ACL_DEFAULT))
         pin=mdi_native_pin_create(directory,birth->stage,&owner,uid,gid,mode);
     if (pin==-EOPNOTSUPP) {
         flags&=~(O_CREAT|O_EXCL|O_TRUNC|O_NOFOLLOW|O_NOCTTY);
@@ -269,22 +280,31 @@ static int catalogue_birth(struct md_inode_birth **owner) {
     struct md_inode_birth *birth=*owner;
     struct md_inode_store *s=birth->store;
     char id[33];
-    int r=mdi_random_id(id);
-    int pin=r ? r : openat(s->objects,birth->stage,O_PATH|O_CLOEXEC|O_NOFOLLOW);
-    if (pin<0 && !r) r=-errno;
+    int r=mdi_write(s);
+    int move=!birth->reserved || s->recording;
+    if (!r && move) r=mdi_random_id(id);
+    if (!r && !move) strcpy(id,birth->stage);
+    int pin=-1;
     struct stat st;
-    if (!r) r=mdi_native_stat(pin,&st,NULL);
-    if (!r) r=mdi_write(s);
-    /* Staging events never acquire a catalogue identity. Only the final move
-     * publishes CREATE/OPEN; failure before commit leaves an owned orphan. */
-    if (!r) r=(int)md_host_rename(s->objects,birth->stage,s->objects,id,RENAME_NOREPLACE);
-    if (!r) strcpy(birth->stage,id);
+    if (!r && birth->reserved) {
+        if (fstatat(s->objects,birth->stage,&st,AT_SYMLINK_NOFOLLOW)) r=-errno;
+        else if (!S_ISREG(st.st_mode) || st.st_nlink!=1 || st.st_dev!=birth->device
+                || st.st_ino!=birth->inode) r=-ESTALE;
+        else { st.st_uid=birth->uid; st.st_gid=birth->gid; st.st_mode=S_IFREG; }
+    } else if (!r) {
+        pin=openat(s->objects,birth->stage,O_PATH|O_CLOEXEC|O_NOFOLLOW);
+        r=pin<0 ? -errno : mdi_native_stat(pin,&st,NULL);
+    }
+    /* A watcher may have arrived after preparation. Publish a new backing
+     * ID for it, so it sees the guest open without private staging events. */
+    if (!r && move) r=(int)md_host_rename(s->objects,birth->stage,s->objects,id,RENAME_NOREPLACE);
+    if (!r && move) strcpy(birth->stage,id);
     struct mdi_node node;
     if (!r) r=mdi_register_object(s,s->lifetime->scope,id,S_IFREG,st.st_mode&07777,st.st_uid,st.st_gid,&st,NULL,&node);
-    if (!r) r=mdi_leaf_import_attributes(s,&node,pin);
+    if (!r && !birth->reserved) r=mdi_leaf_import_attributes(s,&node,pin);
     if (!r) r=mdi_add_name(s,birth->parent.id,birth->name,id);
     if (!r) r=mdi_event(s,birth->parent.id,&node,birth->name,IN_CREATE,NULL);
-    if (!r) r=mdi_sync(s,s->objects);
+    if (!r && move) r=mdi_sync(s,s->objects);
     if (!r && birth->synchronous) s->sync_requested=1;
     if (pin>=0) close(pin);
     int committed=0;

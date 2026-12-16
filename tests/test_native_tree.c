@@ -321,6 +321,74 @@ static struct md_inode_birth *birth_at(struct md_inode_store *s,int dir,const ch
     assert(*pin>=0 && birth);
     return birth;
 }
+static int protected_plan(struct md_inode_store *s,const char *name,struct md_inode_birth **birth,int extra) {
+    int pin=md_inode_plan_open(s,-1,name,O_CREAT|O_EXCL|O_RDWR|extra,0,0,&(struct md_open_completion){0},1,birth);
+    assert(pin>=0 && *birth);
+    char path[64]; test_format(path,sizeof(path),"/proc/self/fd/%d",pin);
+    int fd=open(path,O_RDWR|O_CLOEXEC);
+    assert(fd>=0 && !close(pin));
+    return fd;
+}
+static void reserved_births(const char *path) {
+    struct md_inode_store *s=open_store(path,1);
+    struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000);
+    s->identity=&root;
+    int top=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(top>=0);
+    assert(!md_inode_import_metadata(s,top,0,0,0777));
+    struct md_inode_store *peer=open_store(path,0);
+    s->identity=peer->identity=&user;
+    struct md_inode_statistics stats={0}; md_inode_measure(s,&stats);
+    struct md_inode_birth *a=NULL,*b=NULL;
+    int fd=protected_plan(s,"/fresh",&a,O_DSYNC);
+    int other=protected_plan(peer,"/fresh",&b,0);
+    struct stat st,os;
+    assert(!fstat(fd,&st) && !fstat(other,&os) && st.st_ino!=os.st_ino);
+    assert(md_inode_stat(peer,-1,"/fresh",0,&st)==-ENOENT);
+    assert(!md_inode_birth_commit(&a) && !a && stats.checkpoint.calls==1);
+    assert(md_inode_birth_commit(&b)==-EEXIST && b && !md_inode_birth_discard(&b));
+    assert(!fstat(other,&os) && !os.st_nlink && !close(other));
+    assert(!native(s,"/fresh") && !md_inode_fstat_origin(peer,fd,&st,1));
+    assert(!(st.st_mode&07777) && st.st_uid==1000 && st.st_gid==1000 && st.st_nlink==1);
+    assert(md_inode_open(peer,-1,"/fresh",O_RDONLY,0)==-EACCES);
+    assert(write(fd,"data",4)==4 && !change_mode(s,fd,NULL,0640));
+    assert(!md_inode_link(peer,-1,"/fresh",-1,"/alias",0));
+    assert(!md_inode_rename(s,-1,"/fresh",-1,"/moved",0));
+    assert(!md_inode_fstat_origin(peer,fd,&os,1) && os.st_ino==st.st_ino && os.st_nlink==2);
+    assert(!close(fd));
+    fd=protected_plan(s,"/drop",&a,0);
+    assert(!md_inode_birth_discard(&a) && !fstat(fd,&st) && !st.st_nlink && !close(fd));
+    uint64_t barriers=stats.sync_directory.calls;
+    for (int i=0;i<35;i++) {
+        char name[32]; test_format(name,sizeof(name),"/private-%d",i);
+        fd=protected_plan(s,name,&a,0);
+        assert(!md_inode_birth_commit(&a) && !fstat(fd,&st) && !st.st_size && !close(fd));
+    }
+    assert(stats.sync_directory.calls>barriers && stats.sync_directory.calls-barriers<8);
+    assert(!scalar(s,"SELECT count(*) FROM allocation_reserve WHERE kind=32768"));
+    /* A new watcher between prepare and commit requires the publication move. */
+    fd=protected_plan(s,"/seen",&a,0);
+    int watch=md_inode_watch_create(peer,IN_NONBLOCK);
+    assert(watch>=0 && md_inode_watch_add(peer,watch,top,IN_CREATE|IN_OPEN|IN_ATTRIB)>0);
+    assert(!md_inode_birth_commit(&a) && !close(fd));
+    union { struct inotify_event align; char data[4096]; } events;
+    ssize_t count=md_inode_watch_read(peer,watch,events.data,sizeof(events.data),NULL,NULL);
+    unsigned creates=0,opens=0;
+    for (ssize_t at=0;at<count;) {
+        struct inotify_event *ev=(void *)(events.data+at); at+=(ssize_t)(sizeof(*ev)+ev->len);
+        assert(ev->len && !strcmp(ev->name,"seen"));
+        if (ev->mask==IN_CREATE) ++creates;
+        else { assert(ev->mask==IN_OPEN); ++opens; }
+    }
+    assert(creates==1 && opens==1 && !close(watch) && !close(top));
+    md_inode_store_close(peer); md_inode_store_close(s);
+    s=open_store(path,0); s->identity=&user;
+    fd=md_inode_open(s,-1,"/alias",O_RDONLY,0);
+    char data[4]; assert(fd>=0 && read(fd,data,4)==4 && !memcmp(data,"data",4) && !close(fd));
+    st=attributes(s,"/seen",0);
+    assert(!(st.st_mode&07777) && st.st_uid==1000 && st.st_gid==1000);
+    audit(s); md_inode_store_close(s);
+    puts("PASS private catalogue births, racing plans, discard, durable aliases, watched publication and cleanup");
+}
 /* Native births are staged outside the flat backing root. Nodes, owners and
  * permissions observed by one operation are never reused by the next. */
 static void births(const char *path) {
@@ -958,6 +1026,7 @@ int main(int argc,char **argv) {
     test_format(store,sizeof(store),"%s/ownership",argv[1]); ownership(store);
     test_format(store,sizeof(store),"%s/descriptors",argv[1]); descriptors(store);
     test_format(store,sizeof(store),"%s/births",argv[1]); births(store);
+    test_format(store,sizeof(store),"%s/reserved",argv[1]); reserved_births(store);
     test_format(store,sizeof(store),"%s/queries",argv[1]); native_queries(store);
     test_format(store,sizeof(store),"%s/links",argv[1]); link_pins(store);
     test_format(store,sizeof(store),"%s/retained",argv[1]); retained_open(store);
