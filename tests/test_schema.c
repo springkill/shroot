@@ -179,7 +179,9 @@ static void historical(const char *path,int revision,struct stat *file) {
     assert(sqlite3_exec(db,"INSERT INTO inode_views(scope,kind) VALUES('00000000000000000000000000000000',0);"
         "INSERT INTO names(parent,name,object) VALUES('00000000000000000000000000000000',x'66696c65','11111111111111111111111111111111'),"
         "('00000000000000000000000000000000',x'616c696173','11111111111111111111111111111111');"
-        "INSERT INTO allocation_reserve(backing) VALUES('22222222222222222222222222222222');COMMIT",NULL,NULL,NULL)==SQLITE_OK);
+        "INSERT INTO allocation_reserve(backing) VALUES('22222222222222222222222222222222')",NULL,NULL,NULL)==SQLITE_OK);
+    if (revision>=8) assert(sqlite3_exec(db,format17_revision8,NULL,NULL,NULL)==SQLITE_OK);
+    assert(sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK);
     assert(sqlite3_close(db)==SQLITE_OK); close(objects); close(root);
 }
 static void native_value(struct md_inode_store *s) {
@@ -432,7 +434,7 @@ int main(int argc,char **argv) {
     char path[PATH_MAX];
     snprintf(path,sizeof(path),"%s/fresh",argv[1]); initialize(path);
     struct md_inode_store *fresh=NULL; assert(!md_inode_store_open(path,0,&fresh));
-    for (int revision=1;revision<=7;++revision) {
+    for (int revision=1;revision<=8;++revision) {
         snprintf(path,sizeof(path),"%s/revision-%d",argv[1],revision); baseline(path,revision,fresh);
     }
     md_inode_store_close(fresh);

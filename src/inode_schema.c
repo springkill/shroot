@@ -71,8 +71,10 @@ int md_inode_store_format(void) { return 17; }
 #define NATIVE_DIRECTORY_UPGRADE \
     "ALTER TABLE objects ADD COLUMN root_leaves INTEGER NOT NULL DEFAULT 0 CHECK(root_leaves IN (0,1));" \
     "UPDATE objects SET root_leaves=1 WHERE kind=16384 AND (uid!=0 OR gid!=0);"
+/* Revision 9 admits an inherited regular file with a zero-access selector.
+ * No existing bodies or catalogue rows need conversion. */
 static const char *const revisions[]={PUBLICATION_SCHEMA,XATTR_UPGRADE,DENTRY_UPGRADE,"SELECT 1",DETACHED_XATTR_SCHEMA,
-    RESERVE_KIND_SCHEMA,NATIVE_DIRECTORY_UPGRADE};
+    RESERVE_KIND_SCHEMA,NATIVE_DIRECTORY_UPGRADE,"SELECT 1"};
 const struct mdi_schema_plan mdi_schema_current = {revisions,sizeof(revisions)/sizeof(*revisions)};
 int md_inode_store_revision(void) { return 1 + (int)mdi_schema_current.count; }
 

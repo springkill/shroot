@@ -15,8 +15,8 @@ int mdi_leaf_resolve(struct md_inode_store *,const char *anchor,const char *back
 /* Inherited owner of a native entry, from its current physical parent. */
 int mdi_leaf_owner(struct md_inode_store *,const struct mdi_node *,struct mdi_native_owner *);
 /* Make the inherited owner of node, or of every selector-less child of a
- * directory, explicit before that inheritance changes. Children that are
- * symlinks are promoted, which may promote the directory itself. */
+ * directory, explicit before that inheritance changes. Symlinks and zero
+ * selectors are promoted, which can promote the directory itself. */
 int mdi_leaf_pin_owner(struct md_inode_store *,const struct mdi_node *,const struct mdi_native_owner *current);
 /* Retire remembered native descriptor resolutions in this connection. */
 void mdi_leaf_forget(struct md_inode_store *);

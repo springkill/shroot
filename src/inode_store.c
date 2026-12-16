@@ -481,6 +481,20 @@ int md_inode_link(struct md_inode_store *s, int sourcefd, const char *source,
     if (!r) r = mdi_event(s, NULL, &a.node, NULL, IN_ATTRIB, NULL);
     return mdi_commit(s, r);
 }
+/* The last unlink selects the staged snapshot for retained descriptors.
+ * After power loss an unselected snapshot may be missing. Promote in that
+ * case instead of changing visible attributes just before removal. */
+static int prepare_removal(struct md_inode_store *s,struct mdi_location *loc) {
+    int r=mdi_super_preserve_writer(s,&loc->node);
+    if (r || !loc->node.native || loc->node.kind!=S_IFREG || loc->node.mode) return r;
+    struct mdi_native_owner owner;
+    mdi_leaf_inherited(&loc->parent,&owner);
+    int fd=mdi_backing_open(s,&loc->node,O_PATH);
+    if (fd<0) return fd;
+    r=mdi_native_can_detach(fd,&owner);
+    close(fd);
+    return r<0 ? r : r ? 0 : mdi_leaf_promote(s,&loc->node);
+}
 int md_inode_unlink(struct md_inode_store *s, int dirfd, const char *path, int flags) {
     if (flags & ~AT_REMOVEDIR) return -EINVAL;
     int r = mdi_begin(s, 0);
@@ -504,7 +518,7 @@ int md_inode_unlink(struct md_inode_store *s, int dirfd, const char *path, int f
     if (!r) r = mdi_parent_writable(s, &loc.parent);
     if (!r) r = mdi_sticky(s, &loc);
     if (!r) r=mdi_landlock(s,&loc.parent,NULL,loc.node.kind==S_IFDIR ? MD_LL_REMOVE_DIR : MD_LL_REMOVE_FILE);
-    if (!r) r=mdi_super_preserve_writer(s,&loc.node);
+    if (!r) r=prepare_removal(s,&loc);
     if (!r && loc.node.native) {
         int directory=mdi_directory_pin(s,&loc.parent);
         r=unlinkat(directory<0 ? s->objects : directory,
@@ -605,7 +619,15 @@ int md_inode_rename(struct md_inode_store *s, int sourcefd, const char *source,
         if (!r) r = mdi_parent_writable(s, &b.parent);
         if (!r) r = mdi_sticky(s, &a);
         if (!r && b.exists) r = mdi_sticky(s, &b);
-        if (!r && b.exists && flags!=RENAME_EXCHANGE) r=mdi_super_preserve_writer(s,&b.node);
+        if (!r && b.exists && flags!=RENAME_EXCHANGE && b.node.native) {
+            r=prepare_removal(s,&b);
+            /* A retained writer or lost snapshot can promote the target's
+             * whole parent chain, including a shared ancestor of the source. */
+            if (!r && !b.node.native) {
+                if (promoted>=MDI_PROMOTION_PASSES) { r=-EIO; break; }
+                continue;
+            }
+        }
         int native_name=!r && a.node.native ? mdi_overlay_native_name(s,&b.parent,b.name) : -EOPNOTSUPP;
         if (!r && native_name && native_name!=-EOPNOTSUPP) r=native_name;
         if (!r && a.node.native && !native_name && b.parent.mode>=0 && !b.parent.source

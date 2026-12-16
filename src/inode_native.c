@@ -13,7 +13,16 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
-enum { METADATA_MAGIC=0x32464c53, METADATA_MODE=01700 };
+enum { METADATA_MAGIC=0x32464c53, METADATA_MODE=01700, ZERO_MODE=01600 };
+static int zero_mode(mode_t physical) {
+    return S_ISREG(physical) && (physical&07777)==ZERO_MODE;
+}
+int mdi_native_recorded(const struct stat *st) {
+    return (st->st_mode&07777)==METADATA_MODE || (!st->st_nlink && zero_mode(st->st_mode));
+}
+static mode_t inherited_mode(mode_t physical) {
+    return zero_mode(physical) ? 0 : physical&07777;
+}
 struct metadata { uint32_t magic,uid,gid,mode,acl,cap; unsigned char data[]; };
 _Static_assert(sizeof(struct metadata)==24,"native leaf metadata layout");
 int mdi_native_private_attribute(const char *name) { return !strncmp(name,"user.shroot.",12); }
@@ -67,9 +76,7 @@ int mdi_native_pin_create(int directory,const char *name,const struct mdi_native
     if (unlinkat(directory,name,0)) return -errno;
     return -error;
 }
-int mdi_native_create_in(int directory,const char *parent,const char *name,int flags,
-        const struct mdi_native_owner *owner,uint32_t uid,uint32_t gid,mode_t mode) {
-    if (!mdi_native_selectorless(owner,S_IFREG,uid,gid,mode)) return -EOPNOTSUPP;
+static int create_in(int directory,const char *parent,const char *name,int flags,mode_t mode) {
     if (flags&~(MD_O_ACCMODE|O_CLOEXEC|O_NONBLOCK|O_APPEND|O_SYNC|O_DSYNC|O_DIRECT|O_NOATIME|MD_O_LARGEFILE)
             || (flags&MD_O_ACCMODE)==MD_O_ACCMODE) return -EINVAL;
     char path[NAME_MAX+34];
@@ -78,6 +85,11 @@ int mdi_native_create_in(int directory,const char *parent,const char *name,int f
     name=path;
     int fd=openat(directory,name,flags|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,mode);
     return fd<0 ? -errno : fd;
+}
+int mdi_native_create_in(int directory,const char *parent,const char *name,int flags,
+        const struct mdi_native_owner *owner,uint32_t uid,uint32_t gid,mode_t mode) {
+    if (!mdi_native_selectorless(owner,S_IFREG,uid,gid,mode)) return -EOPNOTSUPP;
+    return create_in(directory,parent,name,flags,mode);
 }
 int mdi_native_create(int directory,const char *name,int flags,uint32_t uid,uint32_t gid,mode_t mode) {
     return mdi_native_create_in(directory,NULL,name,flags,NULL,uid,gid,mode);
@@ -128,6 +140,21 @@ static int sync_metadata(int fd) {
     int r=fsync(copy) ? -errno : 0;
     close(copy); return r;
 }
+int mdi_native_prepare_zero(int directory,const char *stage,int flags,const struct mdi_native_owner *owner) {
+    /* While named, the selector and parent alone define the complete state.
+     * Prepare the snapshot for open-unlinked descriptors before publication
+     * so removing a name needs no visible attribute change. */
+    if (!owner || owner->uid==UINT32_MAX || owner->gid==UINT32_MAX) return -EINVAL;
+    int fd=create_in(directory,NULL,stage,flags,ZERO_MODE);
+    if (fd<0) return fd;
+    struct stat st;
+    int r=fstat(fd,&st) ? -errno : zero_mode(st.st_mode) ? 0 : -EOPNOTSUPP;
+    struct metadata record={.magic=htole32(METADATA_MAGIC),.uid=htole32(owner->uid),.gid=htole32(owner->gid)};
+    if (!r) r=set(fd,&record);
+    if (!r) return fd;
+    close(fd);
+    return unlinkat(directory,stage,0) ? -errno : r;
+}
 int mdi_native_prepare(int objects,const char *name,int flags,uint32_t uid,uint32_t gid,mode_t mode,bool persistent) {
     if (uid==UINT32_MAX || gid==UINT32_MAX || (mode&~07777)) return -EINVAL;
     int fd=mdi_native_create(objects,name,flags,0,0,0600);
@@ -160,7 +187,7 @@ static int valid_physical(const struct stat *st) {
     if (S_ISLNK(st->st_mode)) return st->st_nlink>1 ? -EINVAL : 0;
     if (!S_ISDIR(st->st_mode) && (!S_ISREG(st->st_mode) || st->st_nlink>1)) return -EINVAL;
     mode_t mode=st->st_mode&07777;
-    return mode==METADATA_MODE || mdi_native_plain(st->st_mode&S_IFMT,mode) ? 0 : -EIO;
+    return mode==METADATA_MODE || zero_mode(st->st_mode) || mdi_native_plain(st->st_mode&S_IFMT,mode) ? 0 : -EIO;
 }
 static int physical(int fd,struct stat *st) {
     return fstat(fd,st) ? -errno : valid_physical(st);
@@ -176,9 +203,9 @@ static int load(int fd,const char *name,const struct stat *st,struct metadata_bu
         const struct mdi_native_owner *owner) {
     buffer->record=(void *)buffer->local;
     struct metadata *p=buffer->record;
-    if (!(st->st_mode&S_ISVTX) || S_ISLNK(st->st_mode)) {
+    if (!mdi_native_recorded(st) || S_ISLNK(st->st_mode)) {
         *p=(struct metadata){.magic=htole32(METADATA_MAGIC),.uid=htole32(inherited_uid(owner)),
-            .gid=htole32(inherited_gid(owner)),.mode=htole32(st->st_mode&07777)};
+            .gid=htole32(inherited_gid(owner)),.mode=htole32(inherited_mode(st->st_mode))};
         return 0;
     }
     /* The complete xattr is one atomic observation. Common ownership/mode and
@@ -216,7 +243,7 @@ static int publish(int fd,const struct stat *st,const struct metadata *old,const
     /* A symlink has no inode metadata record or mode; its owner is inherited. */
     if (S_ISLNK(st->st_mode)) return -EOPNOTSUPP;
     int r=0;
-    if (!(st->st_mode&S_ISVTX)) {
+    if (!mdi_native_recorded(st)) {
         /* Persist the old complete state before its selector can reach disk.
          * The final xattr replacement atomically publishes mode, ACL and caps. */
         r=set(fd,old);
@@ -229,7 +256,8 @@ static int project(int fd,const char *name,struct stat *st,unsigned *acl,const s
     if (acl) *acl=0;
     int r=valid_physical(st);
     if (r) return r;
-    if (!(st->st_mode&S_ISVTX) || S_ISLNK(st->st_mode)) {
+    if (!mdi_native_recorded(st) || S_ISLNK(st->st_mode)) {
+        if (zero_mode(st->st_mode)) st->st_mode=S_IFREG;
         st->st_uid=inherited_uid(owner); st->st_gid=inherited_gid(owner); return 0;
     }
     struct metadata_buffer buffer;
@@ -275,7 +303,7 @@ static int metadata(int fd,uint32_t uid,uint32_t gid,mode_t mode,int clear_capab
         if (uid!=inherited_uid(owner) || gid!=inherited_gid(owner)) return -EOPNOTSUPP;
         return 0;
     }
-    if (!(st.st_mode&S_ISVTX) && mdi_native_selectorless(owner,st.st_mode&S_IFMT,uid,gid,mode))
+    if (!mdi_native_recorded(&st) && mdi_native_selectorless(owner,st.st_mode&S_IFMT,uid,gid,mode))
         return mode==(st.st_mode&07777) ? 0 : change_mode(fd,mode);
     struct metadata_buffer buffer;
     r=load(fd,NULL,&st,&buffer,owner);
@@ -296,14 +324,25 @@ int mdi_native_metadata(int fd,uint32_t uid,uint32_t gid,mode_t mode,bool persis
 int mdi_native_chown(int fd,uint32_t uid,uint32_t gid,mode_t mode,bool persistent,const struct mdi_native_owner *owner) {
     return metadata(fd,uid,gid,mode,1,persistent,owner);
 }
-int mdi_native_record_prepare(int fd,const struct mdi_native_owner *current) {
+int mdi_native_can_detach(int fd,const struct mdi_native_owner *owner) {
     struct stat st;
     int r=physical(fd,&st);
     if (r) return r;
-    if (S_ISLNK(st.st_mode)) return -EOPNOTSUPP;
-    if (st.st_mode&S_ISVTX) return 0;
+    if (!zero_mode(st.st_mode)) return 1;
+    struct metadata saved,expected={.magic=htole32(METADATA_MAGIC),
+        .uid=htole32(owner->uid),.gid=htole32(owner->gid)};
+    ssize_t n=get(fd,NULL,&saved,sizeof(saved));
+    if (n<0 && n!=-ENODATA && n!=-ERANGE) return (int)n;
+    return n==sizeof(saved) && !memcmp(&saved,&expected,sizeof(saved));
+}
+int mdi_native_record_prepare(int fd,const struct mdi_native_owner *current,bool staged) {
+    struct stat st;
+    int r=physical(fd,&st);
+    if (r) return r;
+    if (S_ISLNK(st.st_mode) || (!staged && zero_mode(st.st_mode))) return -EOPNOTSUPP;
+    if (mdi_native_recorded(&st)) return 0;
     struct metadata record={.magic=htole32(METADATA_MAGIC),.uid=htole32(inherited_uid(current)),
-        .gid=htole32(inherited_gid(current)),.mode=htole32(st.st_mode&07777)};
+        .gid=htole32(inherited_gid(current)),.mode=htole32(inherited_mode(st.st_mode))};
     r=set(fd,&record);
     return r ? r : 1;
 }
@@ -315,7 +354,7 @@ static int attributes(int fd,struct metadata_buffer *buffer) {
     struct stat st;
     int r=physical(fd,&st);
     if (r) return r;
-    if (!(st.st_mode&S_ISVTX) || S_ISLNK(st.st_mode)) return -ENODATA;
+    if (!mdi_native_recorded(&st) || S_ISLNK(st.st_mode)) return -ENODATA;
     return load(fd,NULL,&st,buffer,NULL);
 }
 int mdi_native_attributes(int fd,int (*visit)(void *,const void *,size_t,const void *,size_t),void *context) {

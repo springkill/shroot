@@ -1068,7 +1068,9 @@ The owned sequence is:
    so that rename also checks occupancy. Its identity and location can be
    reused only under an uninterrupted store gate with no intervening
    directory invalidation. Catalogue parents require a separate
-   catalogue check. A catalogue birth publishes the logical name in the
+   catalogue check. If the inherited owner changed while the caller opened
+   the pin, the store records the original owner on the hidden body first.
+   A catalogue birth publishes the logical name in the
    namespace transaction. An exclusive mode-zero regular file can take a
    [fresh catalogue backing](inode-store.md) whose file and directory entries
    are already durable. Its identity is rechecked before registration. If a
@@ -1080,7 +1082,9 @@ Ordinary implicit-metadata births use `mknodat(S_IFREG)` followed by an O_PATH
 pin. Preparation opens no data description and needs only one spare worker FD;
 the guest still owns the real data open. A denied/unsupported regular-file
 mknodat leaves no name and uses the existing prepare/open path. Exceptional
-ownership, ACLs and other catalogue births retain that path. Failure to capture
+ownership, ACLs and other catalogue births retain that path. Inherited zero
+access uses the [native zero selector](inode-store.md) when eligible.
+Failure to capture
 the pin removes the hidden name before returning the original error; a cleanup
 failure is reported without retry. Conflicts never remove another creator's file.
 

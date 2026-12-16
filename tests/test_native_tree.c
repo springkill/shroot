@@ -303,6 +303,10 @@ static void descriptors(const char *path) {
     md_inode_store_close(s);
     puts("PASS trusted metadata import pins inherited child owners");
 }
+static int change_mode(struct md_inode_store *s,int fd,const char *path,unsigned mode) {
+    struct md_fs_request q={.operation=MD_FS_CHMOD,.directory={fd,-1},.path={path,NULL},.mode=mode};
+    return md_inode_metadata(s,&q);
+}
 static void pending_owner(const char *path) {
     struct md_inode_store *s=open_store(path,1),*peer=open_store(path,0);
     struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000);
@@ -328,9 +332,87 @@ static void pending_owner(const char *path) {
     audit(s); md_inode_store_close(s); md_inode_store_close(peer);
     puts("PASS pending native births retain their creator across peer parent ownership changes");
 }
-static int change_mode(struct md_inode_store *s,int fd,const char *path,unsigned mode) {
-    struct md_fs_request q={.operation=MD_FS_CHMOD,.directory={fd,-1},.path={path,NULL},.mode=mode};
-    return md_inode_metadata(s,&q);
+static void zero_access(const char *path) {
+    struct md_inode_store *s=open_store(path,1);
+    struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000);
+    s->identity=&root;
+    int top=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(top>=0);
+    assert(!md_inode_import_metadata(s,top,0,0,0755) && !close(top));
+    assert(!md_inode_mkdir(s,-1,"/home",0755) && !md_inode_mkdir(s,-1,"/other",0755));
+    owner(s,"/home",1000,1000,0);
+    assert(!md_inode_mkdir(s,-1,"/scratch",0755));
+    owner(s,"/scratch",1000,1000,0);
+    s->identity=&user;
+    int fd=md_inode_open(s,-1,"/home/live",O_CREAT|O_EXCL|O_RDWR,0);
+    assert(fd>=0 && write(fd,"x",1)==1 && recorded(s,"/home/live"));
+    assert((physical(s,"/home/live").st_mode&07777)==01600);
+    struct stat st=attributes(s,"/home/live",0);
+    assert(st.st_uid==1000 && st.st_gid==1000 && !(st.st_mode&07777) && st.st_size==1);
+    ino_t ino=st.st_ino;
+    assert(!md_inode_fstat_origin(s,fd,&st,1) && st.st_uid==1000 && st.st_ino==ino && !(st.st_mode&07777));
+    assert(md_inode_open(s,-1,"/home/live",O_RDONLY,0)==-EACCES);
+    for (int lost=0;lost<3;++lost) for (int replace=0;replace<2;++replace) {
+        assert(!md_inode_mkdir(s,-1,"/scratch/sub",0700));
+        int held=md_inode_open(s,-1,"/scratch/sub/file",O_CREAT|O_EXCL|O_RDWR,0);
+        assert(held>=0);
+        /* A power loss can drop the unselected snapshot. Named permissions
+         * and ownership must remain complete without it. */
+        if (lost==1) assert(!fremovexattr(held,MDI_NATIVE_METADATA));
+        if (lost==2) assert(!fsetxattr(held,MDI_NATIVE_METADATA,"stale",5,0));
+        struct stat before,after;
+        assert(!md_inode_fstat_origin(s,held,&before,1) && before.st_uid==1000 && !(before.st_mode&07777));
+        struct md_inode_store *peer=open_store(path,0);
+        peer->identity=&user;
+        int dir=md_inode_open(peer,-1,"/scratch/sub",O_RDONLY|O_DIRECTORY,0);
+        int watch=md_inode_watch_create(peer,IN_NONBLOCK);
+        assert(dir>=0 && watch>=0 && md_inode_watch_add(peer,watch,dir,IN_ATTRIB|IN_DELETE|IN_MOVED_TO)>0);
+        if (replace) {
+            int next=md_inode_create(s,-1,"/scratch/sub/new",0640);
+            assert(next>=0 && !close(next));
+            assert(!md_inode_rename(s,-1,"/scratch/sub/new",-1,"/scratch/sub/file",0));
+        }
+        assert(!md_inode_unlink(s,-1,"/scratch/sub/file",0));
+        union { struct inotify_event align; char data[4096]; } observed;
+        ssize_t count=md_inode_watch_read(peer,watch,observed.data,sizeof(observed.data),NULL,NULL);
+        assert(count>0);
+        unsigned removed=0,moved=0;
+        for (size_t off=0;off<(size_t)count;) {
+            struct inotify_event *event=(void *)(observed.data+off);
+            assert(!(event->mask&IN_ATTRIB));
+            assert(event->len && !strcmp(event->name,"file"));
+            removed+=!!(event->mask&IN_DELETE);
+            moved+=!!(event->mask&IN_MOVED_TO);
+            off+=sizeof(*event)+event->len;
+        }
+        assert(removed==1 && moved==(unsigned)replace);
+        assert(!close(watch) && !close(dir));
+        assert(!md_inode_unlink(s,-1,"/scratch/sub",AT_REMOVEDIR));
+        assert(!md_inode_fstat(peer,held,&after) && !after.st_nlink && after.st_ino==before.st_ino);
+        assert(after.st_uid==1000 && after.st_gid==1000 && !(after.st_mode&07777));
+        assert(!change_mode(peer,held,NULL,0640));
+        assert(!md_inode_fstat_origin(s,held,&after,1) && (after.st_mode&07777)==0640 && after.st_uid==1000);
+        assert(!close(held));
+        md_inode_store_close(peer);
+    }
+    struct md_inode_birth *birth=NULL;
+    int pin=md_inode_plan_open(s,-1,"/home/born",O_CREAT|O_EXCL|O_RDWR,0,0,&(struct md_open_completion){0},1,&birth);
+    assert(pin>=0 && birth && md_inode_stat(s,-1,"/home/born",0,&st)==-ENOENT);
+    assert(!md_inode_birth_commit(&birth) && !birth && recorded(s,"/home/born"));
+    assert((physical(s,"/home/born").st_mode&07777)==01600);
+    assert(!md_inode_fstat_origin(s,pin,&st,1) && st.st_uid==1000 && !(st.st_mode&07777));
+    md_inode_store_close(s); s=open_store(path,0); s->identity=&root;
+    assert(!md_inode_rename(s,-1,"/home/live",-1,"/other/moved",0));
+    assert(!md_inode_fstat(s,fd,&st) && st.st_uid==1000 && st.st_ino==ino && !(st.st_mode&07777));
+    owner(s,"/home",2000,2000,0);
+    st=attributes(s,"/home/born",0);
+    assert(st.st_uid==1000 && st.st_gid==1000 && !(st.st_mode&07777));
+    assert(!md_inode_link(s,-1,"/home/born",-1,"/alias",0));
+    assert(!md_inode_fstat(s,pin,&st) && st.st_nlink==2 && st.st_uid==1000 && !(st.st_mode&07777));
+    assert(!change_mode(s,fd,NULL,0640) && !md_inode_unlink(s,-1,"/other/moved",0));
+    assert(!md_inode_fstat(s,fd,&st) && !st.st_nlink && st.st_uid==1000 && (st.st_mode&07777)==0640);
+    assert(!close(fd) && !close(pin));
+    audit(s); md_inode_store_close(s);
+    puts("PASS mode zero keeps inherited ownership, access checks, pinned creation, promotion and open descriptions");
 }
 static unsigned names_in(int directory,const char *name) {
     int fd=openat(directory,name,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
@@ -1105,8 +1187,9 @@ int main(int argc,char **argv) {
     struct stat probe; assert(!stat(store,&probe)); counted_links=probe.st_nlink==3;
     test_format(store,sizeof(store),"%s/trees",argv[1]); trees(store);
     test_format(store,sizeof(store),"%s/ownership",argv[1]); ownership(store);
-    test_format(store,sizeof(store),"%s/descriptors",argv[1]); descriptors(store);
     test_format(store,sizeof(store),"%s/pending-owner",argv[1]); pending_owner(store);
+    test_format(store,sizeof(store),"%s/zero",argv[1]); zero_access(store);
+    test_format(store,sizeof(store),"%s/descriptors",argv[1]); descriptors(store);
     test_format(store,sizeof(store),"%s/births",argv[1]); births(store);
     test_format(store,sizeof(store),"%s/reserved",argv[1]); reserved_births(store);
     test_format(store,sizeof(store),"%s/attributes",argv[1]); catalogue_attributes(store);

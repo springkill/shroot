@@ -256,6 +256,45 @@ static void interrupted(int directory,int point,int error) {
     reset(); assert(!mdi_native_metadata(fd,42,43,0000,true,NULL)); metadata(fd,42,43,0000,1);
     close(fd); assert(!unlinkat(directory,name,0));
 }
+static void zero_access(int directory) {
+    const struct mdi_native_owner owner={0,0};
+    assert(mdi_native_prepare_zero(directory,"../escape",O_RDWR,&owner)==-EINVAL);
+    assert(mdi_native_prepare_zero(directory,"zero",O_PATH,&owner)==-EINVAL);
+    mode_t old=umask(0200);
+    assert(mdi_native_prepare_zero(directory,"zero",O_RDWR,&owner)==-EOPNOTSUPP);
+    umask(old);
+    reset();
+    fail_at=1;
+    assert(mdi_native_prepare_zero(directory,"zero",O_RDWR,&owner)==-EIO);
+    struct stat st;
+    assert(fstatat(directory,"zero",&st,0)<0 && errno==ENOENT);
+    for (int point=1;point<=4;++point) for (int error=0;error<2;++error) {
+        reset();
+        int fd=mdi_native_prepare_zero(directory,"zero",O_RDWR,&owner);
+        assert(fd>=0 && write(fd,"z",1)==1);
+        metadata(fd,0,0,0,1);
+        assert(mdi_native_attribute(fd,0,NULL,0)==-ENODATA && mdi_native_attribute(fd,1,NULL,0)==-ENODATA);
+        assert(!gets && sets==1 && !syncs);
+        reset();
+        if (error) {
+            fail_at=point;
+            assert(mdi_native_metadata(fd,42,43,0640,true,NULL)==-EIO);
+            fail_at=0;
+        } else {
+            pid_t child=fork(); assert(child>=0);
+            if (!child) { kill_after=point; (void)mdi_native_metadata(fd,42,43,0640,true,NULL); _exit(97); }
+            int status; assert(waitpid(child,&status,0)==child && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+        }
+        assert(!close(fd));
+        fd=openat(directory,"zero",O_RDWR|O_CLOEXEC); assert(fd>=0);
+        int committed=!error && point==4;
+        metadata(fd,committed ? 42 : 0,committed ? 43 : 0,committed ? 0640 : 0,1);
+        char b; assert(read(fd,&b,1)==1 && b=='z');
+        assert(!close(fd) && !unlinkat(directory,"zero",0));
+    }
+    reset();
+    puts("PASS zero access stages the retained owner without a barrier and transitions preserve the old or new mode");
+}
 static void staged(int directory) {
     for (int point=1;point<=3;++point) for (int error=0;error<2;++error) {
         reset();
@@ -1333,6 +1372,7 @@ int main(int argc,char **argv) {
     assert(argc==2 && argv[1][0]=='/' && !mkdir(argv[1],0700)); umask(0);
     int directory=open(argv[1],O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(directory>=0);
     identities(); ordinary(directory); pinned_birth(directory); detached(directory); staged(directory);
+    zero_access(directory);
     for (int point=1;point<=4;++point) for (int error=0;error<2;++error) interrupted(directory,point,error);
     puts("PASS SIGKILL and IO failures at all four metadata transition steps retain old-or-new logical permissions");
     reset(); malformed(directory); metadata_reads(directory); watch(directory); close(directory);

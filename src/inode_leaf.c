@@ -50,6 +50,10 @@ static int birth_attributes(struct md_inode_store *s,const struct mdi_node *pare
  * which becomes a catalogue object. */
 static int prepare_backing(struct md_inode_store *s,const struct mdi_node *parent,int directory,const char *stage,
         int flags,const struct mdi_native_owner *owner,uint32_t uid,uint32_t gid,mode_t mode) {
+    if (!mode && owner && uid==owner->uid && gid==owner->gid && !(parent->acl_mask&MD_ACL_DEFAULT)) {
+        int fd=mdi_native_prepare_zero(directory,stage,flags,owner);
+        if (fd!=-EOPNOTSUPP) return fd;
+    }
     int fd=mdi_native_selectorless(owner,S_IFREG,uid,gid,mode)
         ? mdi_native_create_in(directory,NULL,stage,flags,owner,uid,gid,mode)
         : mdi_native_prepare(directory,stage,flags,uid,gid,mode,!s->lifetime->temporary);
@@ -325,7 +329,7 @@ static int birth_owner(const struct md_inode_birth *birth,const struct mdi_node 
     if (from.uid==to.uid && from.gid==to.gid) return 0;
     int fd=openat(directory,birth->stage,O_PATH|O_NOFOLLOW|O_CLOEXEC);
     if (fd<0) return -errno;
-    int r=mdi_native_record_prepare(fd,&from);
+    int r=mdi_native_record_prepare(fd,&from,true);
     if (r==1) r=mdi_native_record_select(fd,!birth->store->lifetime->temporary);
     close(fd);
     return r;
@@ -941,7 +945,7 @@ int mdi_leaf_list(struct md_inode_store *s,const struct mdi_node *parent,int (*v
 int mdi_leaf_pin_owner(struct md_inode_store *s,const struct mdi_node *node,const struct mdi_native_owner *current) {
     int fd=mdi_backing_open(s,node,O_PATH);
     if (fd<0) return fd;
-    int r=mdi_native_record_prepare(fd,current);
+    int r=mdi_native_record_prepare(fd,current,false);
     if (r==1) r=mdi_native_record_select(fd,!s->lifetime->temporary);
     close(fd); return r;
 }
@@ -950,19 +954,19 @@ struct pinned_children {
     const struct mdi_node *parent;
     struct mdi_native_owner owner;
     char (*names)[NAME_MAX+1];
-    size_t count,capacity,links;
+    size_t count,capacity,promotions;
 };
-static int remember(struct pinned_children *p,const char *name,int link) {
+static int remember(struct pinned_children *p,const char *name,int promote) {
     if (p->count==p->capacity) {
         size_t size=p->capacity ? p->capacity*2 : 16;
         void *grown=realloc(p->names,size*sizeof(*p->names));
         if (!grown) return -ENOMEM;
         p->names=grown; p->capacity=size;
     }
-    /* Selectors fill from the front; symlinks are moved behind them. */
-    if (link) { memcpy(p->names[p->count++],name,strlen(name)+1); ++p->links; return 0; }
-    size_t at=p->count-p->links;
-    if (p->links) memcpy(p->names[p->count],p->names[at],sizeof(*p->names));
+    /* Selectors fill from the front. Entries needing promotion follow. */
+    if (promote) { memcpy(p->names[p->count++],name,strlen(name)+1); ++p->promotions; return 0; }
+    size_t at=p->count-p->promotions;
+    if (p->promotions) memcpy(p->names[p->count],p->names[at],sizeof(*p->names));
     memcpy(p->names[at],name,strlen(name)+1);
     ++p->count; return 0;
 }
@@ -972,7 +976,7 @@ static int pin_child(const char *name,void *data) {
     int r=leaf_path(path,p->parent->backing,name);
     int fd=r ? -1 : openat(p->store->objects,path,O_PATH|O_NOFOLLOW|O_CLOEXEC);
     if (!r && fd<0) r=-errno;
-    if (!r) r=mdi_native_record_prepare(fd,&p->owner);
+    if (!r) r=mdi_native_record_prepare(fd,&p->owner,false);
     if (fd>=0) close(fd);
     if (r==-EOPNOTSUPP) return remember(p,name,1);
     return r==1 ? remember(p,name,0) : r;
@@ -981,7 +985,7 @@ int mdi_leaf_pin_children(struct md_inode_store *s,struct mdi_node *directory) {
     struct pinned_children p={.store=s,.parent=directory};
     mdi_leaf_inherited(directory,&p.owner);
     int r=mdi_leaf_list(s,directory,pin_child,&p);
-    size_t records=p.count-p.links;
+    size_t records=p.count-p.promotions;
     /* One filesystem barrier makes every record durable before any selector. */
     if (!r && records && !s->lifetime->temporary && syncfs(s->objects)) r=-errno;
     for (size_t i=0;!r && i<records;++i) {
@@ -992,11 +996,11 @@ int mdi_leaf_pin_children(struct md_inode_store *s,struct mdi_node *directory) {
         if (!r) r=mdi_native_record_select(fd,false);
         if (fd>=0) close(fd);
     }
-    if (!r && p.links) r=mdi_leaf_promote(s,directory);
+    if (!r && p.promotions) r=mdi_leaf_promote(s,directory);
     for (size_t i=records;!r && i<p.count;++i) {
-        struct mdi_node link;
-        r=mdi_leaf_lookup(s,directory,p.names[i],&link,NULL,NULL);
-        if (!r) r=mdi_leaf_promote(s,&link);
+        struct mdi_node child;
+        r=mdi_leaf_lookup(s,directory,p.names[i],&child,NULL,NULL);
+        if (!r) r=mdi_leaf_promote(s,&child);
     }
     free(p.names);
     /* Retire remembered inherited owners here and in other connections. */

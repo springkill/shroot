@@ -107,7 +107,7 @@ unlink, including stale listeners; existing connections survive unlink/rebind.
 Format 17 is the compatibility baseline. SQLite `application_id=0x53485254`
 identifies Shroot, `user_version=17` identifies the storage family, and the
 `properties` row `schema-revision` identifies the metadata revision (initially 1,
-currently 8). Revision 2 adds native-publication intents and large directory-cookie
+currently 9). Revision 2 adds native-publication intents and large directory-cookie
 mappings. Revision 3 replaces fixed overlay-attribute slots with named logical
 xattrs, preserving existing overlay values and tombstones. Guest `trusted.*`
 attributes use the same inode identity and guest capability checks; they do not
@@ -125,6 +125,8 @@ Revision 8 adds `objects.root_leaves`. It is set for directories that were not
 root-owned before the upgrade, whose selector-less leaves remained root-owned;
 new directories have selector-less entries inherit their owner (see
 [native directory trees](#native-directory-trees)).
+Revision 9 admits physical mode 01600 for native zero-access regular files.
+Earlier readers must decline the new encoding. No backing needs conversion.
 These revisions do not move installed
 data or change image import identity.
 Admission validates those markers before current-schema namespace queries or
@@ -331,7 +333,9 @@ A selector-less native entry has its directory's logical owner (root for a
 catalogue directory with `root_leaves`) and uses its native name and mode. A
 regular leaf qualifies when owner-readable/writable without sticky or set-ID bits;
 create, stat, ordinary chmod, rename and unlink need no SQL writes, metadata xattr
-or forced synchronization. Other ownership/modes use the same native-name
+or forced synchronization. A zero-access regular file with an inherited owner
+and no default ACL can also be published without a barrier, using the complete
+physical selector described below. Other ownership/modes use the same native-name
 representation with sparse metadata. Creation prepares a private backing, installs its selector and complete
 metadata, syncs it once, then atomically publishes the name with
 `RENAME_NOREPLACE`. Native births are prepared in the backing root's small,
@@ -367,7 +371,8 @@ catalogue directories.
 
 A selector-less entry has no owner of its own. Before a directory changes owner,
 `mdi_leaf_pin_children` records the current owner on its inheriting children
-with one `syncfs` before selecting them; symlink children are promoted. A
+with one `syncfs` before selecting them. Symlinks and zero selectors use
+catalogue promotion. A
 rename to a directory with another owner records the moved entry's owner first.
 Unlink does not; an unlinked selector-less entry resolves its owner through its
 former parent while that directory exists, otherwise it reports root.
@@ -454,6 +459,19 @@ Returning to an eligible root-owned state is one native chmod; the old xattr
 becomes inert, so subsequent stat again avoids xattr lookup. Missing or malformed
 selected metadata fails explicitly. This requires usable native user xattrs before
 enabling leaf creation in a store; capability denial must not be inferred away.
+
+For a regular file with physical mode 01600 and a live name, the entire logical
+state is mode 0000 with the inherited owner and no ACL or capabilities. Staging
+checks the actual creation mode and writes a private owner snapshot before
+publication. The linked file ignores the snapshot, including after power loss.
+An owner change or move across owners promotes the file before inheritance can
+change. Metadata edits use the same ordered transition as other inherited files.
+
+Before unlink or rename over the last name, the store checks the snapshot
+against the live inherited state. Removal selects the snapshot for surviving
+descriptors without a visible attribute rewrite. A missing or stale snapshot
+requires catalogue promotion before removal. No descriptor survives power loss.
+The normal limitations of [promotion notifications](watches.md#limits) apply.
 
 Metadata operations use the retained FD, including after rename/unlink.
 For an attached native leaf observed without a metadata selector, an unchanged
