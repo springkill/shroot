@@ -337,12 +337,55 @@ static void descriptor_metadata(const char *base) {
     puts("PASS descriptor metadata checks live identity, flags and credentials in each operation");
     puts("PASS path xattr reads follow links, check live permissions and honor hardlink promotion");
 }
+static void scoped_directories(struct md_filesystem *fs) {
+    struct md_inode_store *s=fs->store;
+    const struct md_identity *previous=s->identity;
+    struct md_identity owner=md_identity_new(0,0),user=md_identity_new(1000,1000);
+    s->identity=&owner;
+    assert(!md_inode_mkdir(s,-1,"/scoped",0755));
+    assert(!md_inode_mkdir(s,-1,"/scoped/sub",0755));
+    assert(!md_inode_mkdir(s,-1,"/scoped/locked",0700));
+    assert(!md_inode_mkdir(s,-1,"/scoped/locked/inner",0755));
+    assert(!md_inode_symlink(s,"sub",-1,"/scoped/relative"));
+    assert(!md_inode_symlink(s,"/scoped/sub",-1,"/scoped/absolute"));
+    assert(!md_inode_symlink(s,"../..",-1,"/scoped/sub/out"));
+    int file=md_inode_create(s,-1,"/scoped/file",0644);
+    assert(file>=0 && !close(file));
+    struct md_fs_anchor *base=anchor(fs,"/scoped"),*expected=anchor(fs,"/scoped/sub");
+    assert(!md_inode_rename(s,-1,"/scoped",-1,"/moved-scope",0));
+    assert(!md_inode_mkdir(s,-1,"/scoped",0755));
+    unsigned flags=O_PATH|O_DIRECTORY|O_CLOEXEC;
+    struct md_fs_anchor *child=NULL;
+    assert(!md_inode_operation_window_begin(s));
+    struct md_fs_result r=relative(fs,base,"sub",flags|O_NOFOLLOW,RESOLVE_BENEATH,&child);
+    assert(!r.error && r.fd>=0 && child && md_fs_anchor_same(child,expected));
+    assert(!close(r.fd)); md_fs_anchor_release(child);
+    opens(fs,base,"./sub/../relative/",flags,RESOLVE_BENEATH,0);
+    opens(fs,base,"file",flags,RESOLVE_BENEATH,-ENOTDIR);
+    opens(fs,base,"missing",flags,RESOLVE_BENEATH,-ENOENT);
+    s->identity=&user;
+    opens(fs,base,"locked/inner",flags,RESOLVE_BENEATH,-EACCES);
+    assert(mdi_window_retained(s) && !md_inode_operation_window_end(s));
+    s->identity=&owner;
+    opens(fs,base,"locked/inner",flags,RESOLVE_BENEATH,0);
+    opens(fs,base,"../scoped",flags,RESOLVE_BENEATH,-EXDEV);
+    opens(fs,base,"absolute",flags,RESOLVE_BENEATH,-EXDEV);
+    opens(fs,base,"sub/out",flags,RESOLVE_BENEATH,-EXDEV);
+    opens(fs,base,"/sub",flags,RESOLVE_BENEATH,-EXDEV);
+    opens(fs,base,"relative",flags,RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS,-ELOOP);
+    opens(fs,base,"/sub",flags,RESOLVE_IN_ROOT,0);
+    md_fs_anchor_release(expected); md_fs_anchor_release(base);
+    s->identity=previous;
+    md_identity_release(&user); md_identity_release(&owner);
+    puts("PASS anchored directory scope retains one gate and checks identity, search and symlinks");
+}
 static void empty_views(struct md_inode_store *s) {
     struct md_filesystem fs={.store=s}, copy={.store=s};
     struct md_fs_location root={0}, selected;
     assert(!md_fs_mounts_open(&fs,NULL,0));
     pinned_opens(&fs);
     directory_identity(&fs);
+    scoped_directories(&fs);
     assert(!md_fs_mounts_copy(&fs,&root,&copy.mounts,&selected));
     struct md_fs_anchor *base=anchor(&fs,"/"), *fifo=NULL, *second=NULL;
     struct md_inode_statistics costs[2]={0};
@@ -523,6 +566,17 @@ void test_fs_anchor(const char *base) {
     struct md_filesystem original={.store=s}, current={.store=s};
     struct md_fs_attachment entries[]={{host[0],"/mnt",0},{host[1],"/mnt/child",1}};
     assert(!md_fs_mounts_open(&original,entries,2));
+    {
+        struct md_fs_anchor *base=anchor(&original,"/"),*mounted=anchor(&original,"/mnt");
+        struct md_fs_anchor *actual=NULL;
+        assert(!md_inode_operation_window_begin(s));
+        struct md_fs_result scoped=relative(&original,base,"mnt",O_PATH|O_DIRECTORY|O_NOFOLLOW,
+            RESOLVE_BENEATH,&actual);
+        assert(!scoped.error && scoped.fd>=0 && actual && md_fs_anchor_same(actual,mounted));
+        assert(!mdi_window_retained(s) && !md_inode_operation_window_end(s));
+        assert(!close(scoped.fd));
+        md_fs_anchor_release(actual); md_fs_anchor_release(mounted); md_fs_anchor_release(base);
+    }
     struct md_fs_location root={0},rebased;
     assert(!md_fs_mounts_copy(&original,&root,&current.mounts,&rebased));
     assert(!md_mount_policy_set(&current.mounts->tree->mounts[0].policy,MD_MOUNT_READONLY));
