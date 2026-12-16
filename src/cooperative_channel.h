@@ -141,7 +141,7 @@ struct md_entry_channel {
     struct md_entry_fd_group worker_fds[MD_ENTRY_FD_GROUPS];
 };
 static inline int md_entry_view_descriptor(const struct md_entry_channel *c) {
-    unsigned lease=atomic_load_explicit(&c->descriptor.descriptor,memory_order_acquire);
+    unsigned lease=(unsigned)atomic_load_explicit(&c->descriptor.descriptor,memory_order_acquire);
     if (!lease || lease==MD_FD_VIEW_UNTRACKED) return -1;
     if (lease!=MD_FD_VIEW_RESULT) return (int)(lease-1);
     if (atomic_load_explicit(&c->native.state,memory_order_acquire)!=MD_NATIVE_DONE

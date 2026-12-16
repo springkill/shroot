@@ -881,6 +881,20 @@ static void recover(struct operation *op) {
     if (op->task && op->task->pid==(int)op->notification.pid) op->task->recovering=1;
     pthread_mutex_unlock(&op->owner->lock);
 }
+static unsigned regular_view(const struct operation *op) {
+    if (!op->order.table ||
+            !(atomic_load_explicit(&op->channel->routes.active,memory_order_acquire)&(1u<<MD_FD_SELECTOR_PROC)))
+        return 0;
+    return md_fd_origins_regular_view(&op->order);
+}
+static void publish_regular(struct operation *op) {
+    unsigned regular=regular_view(op);
+    if (!regular) return;
+    pthread_mutex_lock(&op->owner->lock);
+    if (may_publish_view(op->task,op->channel))
+        md_fd_view_publish_regular(&op->channel->descriptor,regular);
+    pthread_mutex_unlock(&op->owner->lock);
+}
 static int native_offer(struct operation *op) {
     int64_t start=md_cost_begin(op->owner->counts ? &op->owner->native_prepare : NULL);
     struct md_entry_channel *c=op->channel;
@@ -921,11 +935,19 @@ static int native_offer(struct operation *op) {
             lease=(unsigned)n->args[0]+1; flags=native.flags; kind=native.kind;
         }
     }
+    /* The caller can proceed before retirement. Never grant a slot this
+     * effect may replace, or a provisional open awaiting publication. */
+    unsigned regular=op->birth || md_descriptor_duplicate_call(n->number,(unsigned)n->args[1])
+        ? 0 : regular_view(op);
+    if (n->number==SYS_close && (unsigned)n->args[0]<MD_FD_EXACT_SLOTS)
+        regular&=~(1u<<(unsigned)n->args[0]);
     pthread_mutex_lock(&op->owner->lock);
     op->native_plan=2;
     if (lease && may_publish_view(op->task,c)) {
         md_fd_view_publish(&c->descriptor,lease,flags,kind);
     }
+    if (regular && may_publish_view(op->task,c))
+        md_fd_view_publish_regular(&c->descriptor,regular);
     op->native_started=md_cost_begin(op->owner->counts ? &op->owner->native_roundtrip : NULL);
     md_native_offer(n,op->task->stopped);
     if (md_entry_publish_response(c,MD_ENTRY_NATIVE))
@@ -1088,6 +1110,7 @@ static int reply(struct operation *op, const void *data) {
             if (md_fd_origins_native(&op->order,number,&native) && native.origin==op->input_origin)
                 publish_descriptor(op,number,&native);
         }
+        if (!response.error) publish_regular(op);
         cooperative_reply(op,MD_ENTRY_COMPLETED,response.error ? response.error : response.val);
         return 1;
     }
@@ -1460,6 +1483,7 @@ static int native_progress(struct md_namespace_broker *b,struct md_execution_win
                 at=&op->waiting; continue;
             }
             long value=op->channel->native.result;
+            int birth=!!op->birth;
             md_cost_end(b->counts ? &b->native_roundtrip : NULL,op->native_started);
             int64_t start=md_cost_begin(b->counts ? &b->native_retire : NULL);
             int error=0;
@@ -1509,6 +1533,9 @@ static int native_progress(struct md_namespace_broker *b,struct md_execution_win
              * close(-EINTR), which already released its Linux descriptor). */
             enum md_entry_outcome outcome=state==MD_NATIVE_UNKNOWN ? MD_ENTRY_UNKNOWN
                 : state==MD_NATIVE_CANCELLED ? MD_ENTRY_DECLINED : MD_ENTRY_COMPLETED;
+            /* Birth callers wait for commit, including release of custody.
+             * Ordinary native offers may already have a newer caller. */
+            if (birth && state==MD_NATIVE_DONE && value>=0) publish_regular(op);
             int notified=md_entry_native_retire(c,op->sequence,outcome,value);
             if (notified<0) return notified;
             if (notified) {

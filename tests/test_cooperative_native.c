@@ -259,6 +259,27 @@ static void boundary(uintptr_t pc,int kind) {
     if (kind>=9) assert(!close(pair[0]) && !close(pair[1]));
 }
 static struct md_entry_channel channel;
+static void payload_view(void) {
+    struct md_fd_view view={0};
+    uint64_t args[6]={3,0,31};
+    assert(!md_fd_view_payload(&view,SYS_read,args));
+    md_fd_view_publish_regular(&view,1u<<3);
+    assert(md_fd_view_payload(&view,SYS_read,args));
+    assert(md_fd_view_payload(&view,SYS_fadvise64,args));
+    assert(!md_fd_view_payload(&view,SYS_copy_file_range,args));
+    assert(!md_fd_view_payload(&view,SYS_fsync,args));
+    md_fd_view_publish_regular(&view,(1u<<3)|(1u<<31));
+    assert(md_fd_view_payload(&view,SYS_copy_file_range,args));
+    args[2]=35; assert(!md_fd_view_payload(&view,SYS_copy_file_range,args));
+    args[2]=3; args[0]=32; assert(!md_fd_view_payload(&view,SYS_copy_file_range,args));
+    args[0]=(uint64_t)-1; assert(!md_fd_view_payload(&view,SYS_read,args));
+    args[0]=3; md_fd_view_revoke(&view);
+    assert(!md_fd_view_payload(&view,SYS_read,args));
+    md_fd_view_publish_regular(&view,1u<<3);
+    md_fd_view_publish_absence(&view,&(struct md_fd_absence){0});
+    assert(!md_fd_view_payload(&view,SYS_read,args));
+    puts("PASS regular payload views require both exact endpoints and expire on revocation");
+}
 static void descriptor_lease(void) {
     struct md_entry_channel c={0};
     assert(md_entry_view_descriptor(&c)==-1);
@@ -510,7 +531,7 @@ static void unclaimed_park(void) {
 }
 int main(void) {
     unsigned count=0;
-    descriptor_lease();
+    payload_view(); descriptor_lease();
     string_operands();
     open_admission();
     park_handoff();

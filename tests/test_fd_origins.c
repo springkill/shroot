@@ -293,6 +293,35 @@ static void close_lifecycle(void) {
     assert(drain_closed(&closed)==1 && file.closes==5 && file.destroyed==1);
     puts("PASS confirmed FD closes: allocation-free retirement, reuse, dup replacement, exec, last owner and cancelled publication");
 }
+static void regular_views(struct md_mount_namespace *view,struct md_fs_anchor *directory) {
+    struct md_fs_anchor *file=capture(view,memfd_create("regular-view",MFD_CLOEXEC));
+    struct md_fd_origins *files=md_fd_origins_new(); assert(files);
+    struct md_fd_order turn={0},other={0};
+    put(files,8,file,0); put(files,9,directory,0);
+    put(files,31,file,FD_CLOEXEC); put(files,32,file,0);
+    unsigned both=(1u<<8)|(1u<<31);
+    assert(!md_fd_origins_regular_view(&turn));
+    assert(md_fd_order_begin(files,&turn,NULL)==1 && !md_fd_origins_regular_view(&turn));
+    assert(!md_fd_order_start(&turn) && md_fd_origins_regular_view(&turn)==both);
+    struct md_fd_origins *shared=md_fd_origins_fork(files,1); assert(shared==files);
+    assert(!md_fd_origins_regular_view(&turn));
+    md_fd_origins_release(shared);
+    struct md_fd_origins *copy=md_fd_origins_fork(files,0); assert(copy && copy!=files);
+    assert(md_fd_order_begin(copy,&other,NULL)==1 && !md_fd_order_start(&other));
+    assert(md_fd_origins_regular_view(&other)==both);
+    md_fd_origins_exec(copy);
+    assert(md_fd_origins_regular_view(&other)==(1u<<8));
+    assert(!md_fd_order_complete(&other));
+    md_fd_origins_release(copy);
+    assert(md_fd_origins_regular_view(&turn)==both);
+    put(files,8,directory,0);
+    assert(md_fd_origins_regular_view(&turn)==(1u<<31));
+    assert(!md_fd_origins_close_range(files,31,31,0));
+    assert(!md_fd_origins_regular_view(&turn));
+    assert(!md_fd_order_complete(&turn));
+    md_fd_origins_release(files); md_fs_anchor_release(file);
+    puts("PASS exact regular FD views follow ownership, fork, exec, replacement and close");
+}
 static void native_io_proofs(struct md_mount_namespace *view,struct md_fs_anchor *directory) {
     struct md_fs_anchor *file=capture(view,memfd_create("native-io",MFD_CLOEXEC));
     struct md_fd_origins *files=md_fd_origins_new(); assert(files);
@@ -375,16 +404,19 @@ static void native_io_proofs(struct md_mount_namespace *view,struct md_fs_anchor
     put(files,31,file,FD_CLOEXEC);
     assert(!md_fd_mutation_prepare(files,SYS_fcntl,dupargs,&dup_op));
     assert(!md_fd_mutation_commit(&dup_op,files,-EMFILE,NULL,&turn,&a));
+    assert(md_fd_origins_regular_view(&turn)==((1u<<8)|(1u<<31)));
     assert(a.source<0 && md_fd_origins_native_regular(&turn,31));
     assert(!md_fd_mutation_prepare(files,SYS_fcntl,dupargs,&dup_op));
     assert(!md_fd_mutation_commit(&dup_op,files,31,NULL,&turn,&a));
     assert(a.source==127 && a.result==31 && !(a.occupied&(UINT64_C(1)<<31)));
+    assert(md_fd_origins_regular_view(&turn)==(1u<<8));
     static const struct md_fd_object_type type={.destroy=borrowed_file_destroy,.origin=borrowed_file_origin};
     struct borrowed_file typed={.origin=file}; md_fd_object_init(&typed.object,&type);
     struct md_fd_origin_update update;
     assert(!md_fd_origins_prepare_object(files,&typed.object,0,&update));
     md_fd_origins_finish(&update,10);
     assert(md_fd_origins_describe(&turn,10,&native) && !native.origin && !native.kind && !native.flags);
+    assert(md_fd_origins_regular_view(&turn)==(1u<<8));
     assert(!md_fd_origins_native(&turn,10,&native));
     assert(md_fd_origins_recheck(&turn,getpid(),10)==-ESTALE);
     assert(!md_fd_origins_native_regular(&turn,10));
@@ -409,6 +441,7 @@ static void native_io_proofs(struct md_mount_namespace *view,struct md_fs_anchor
     assert(!md_fd_origins_prepare_custody(&update,loan,&turn));
     md_fd_origins_finish(&update,11);
     assert(!md_fd_origins_describe(&turn,11,&native));
+    assert(!md_fd_origins_regular_view(&turn));
     assert(!md_fd_origins_native(&turn,11,&native));
     assert(!md_fd_origins_native_regular(&turn,11));
     assert(!md_fd_origins_close_untracked(&turn,11));
@@ -2014,6 +2047,7 @@ void test_fd_origins(void) {
     assert(first && second);
     struct md_fs_anchor *a=capture(first,open("/",O_PATH|O_CLOEXEC));
     struct md_fs_anchor *b=capture(second,open("/",O_PATH|O_CLOEXEC));
+    regular_views(first,a);
     native_io_proofs(first,a);
     native_anonymous_io();
     provisional_custody(a);

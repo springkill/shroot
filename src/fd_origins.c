@@ -50,12 +50,16 @@ struct md_fd_origins {
     int close_offered;
     unsigned readiness;
     uint64_t occupied;
+    unsigned regular;
     unsigned wide_counts[MD_FD_WIDE_GROUPS];
     atomic_uint loans;
     struct md_fd_loan_slot *loan_head;
 };
 static void entry_link(struct md_fd_origins *t,struct md_fd_origin_entry *e) {
     unsigned group=md_fd_group((unsigned)e->fd);
+    if (group<MD_FD_EXACT_SLOTS && !e->uncertain && !e->loan && !e->channel && !e->native_io
+            && md_fs_anchor_carrier_kind(e->object)==S_IFREG)
+        t->regular|=1u<<group;
     if (group>=MD_FD_EXACT_SLOTS) ++t->wide_counts[group-MD_FD_EXACT_SLOTS];
     t->occupied|=UINT64_C(1)<<group;
     if (md_fd_object_has_readiness(e->object)) ++t->readiness;
@@ -68,6 +72,8 @@ static void entry_link(struct md_fd_origins *t,struct md_fd_origin_entry *e) {
 }
 static void entry_unlink(struct md_fd_origins *t,struct md_fd_origin_entry *e) {
     unsigned group=md_fd_group((unsigned)e->fd);
+    if (group<MD_FD_EXACT_SLOTS)
+        t->regular&=~(1u<<group);
     if (group<MD_FD_EXACT_SLOTS || !--t->wide_counts[group-MD_FD_EXACT_SLOTS])
         t->occupied&=~(UINT64_C(1)<<group);
     if (md_fd_object_has_readiness(e->object)) --t->readiness;
@@ -244,6 +250,15 @@ int md_fd_origins_native(const struct md_fd_order *turn,int fd,struct md_fd_nati
 int md_fd_origins_native_regular(const struct md_fd_order *turn,int fd) {
     struct md_fd_native native;
     return md_fd_origins_native(turn,fd,&native) && native.kind==S_IFREG;
+}
+unsigned md_fd_origins_regular_view(const struct md_fd_order *turn) {
+    if (!turn || !turn->table || !md_fd_origins_exclusive(turn)
+            || md_fd_origins_has_loans(turn->table)) return 0;
+    struct md_fd_origins *t=turn->table;
+    pthread_mutex_lock(&t->lock);
+    unsigned regular=t->regular;
+    pthread_mutex_unlock(&t->lock);
+    return regular;
 }
 int md_fd_origins_native_io(const struct md_fd_order *turn,int fd) {
     if (md_fd_origins_native_regular(turn,fd)) return 1;

@@ -29,7 +29,10 @@ struct md_fd_absence {
 };
 static inline unsigned md_fd_kind_bit(unsigned mode) { return 1u<<((mode&S_IFMT)>>12); }
 struct md_fd_view {
-    atomic_uint descriptor, close_ticket;
+    /* The low half identifies a single slot view. The high half contains
+     * plain regular slots. One release revokes both kinds of authority. */
+    atomic_uint_fast64_t descriptor;
+    atomic_uint close_ticket;
     union {
         struct { unsigned flags,kind; };
         struct md_fd_absence absence;
@@ -43,9 +46,24 @@ static inline void md_fd_view_publish(struct md_fd_view *v,unsigned descriptor,u
     v->flags=flags; v->kind=kind;
     atomic_store_explicit(&v->descriptor,descriptor,memory_order_release);
 }
+/* Only the current reply owner can publish, before waking its caller. */
+static inline void md_fd_view_publish_regular(struct md_fd_view *v,unsigned regular) {
+    unsigned slot=(unsigned)atomic_load_explicit(&v->descriptor,memory_order_relaxed);
+    if (slot!=MD_FD_VIEW_UNTRACKED)
+        atomic_store_explicit(&v->descriptor,slot|((uint64_t)regular<<32),memory_order_release);
+}
 static inline void md_fd_view_publish_absence(struct md_fd_view *v,const struct md_fd_absence *absence) {
     v->absence=*absence;
     atomic_store_explicit(&v->descriptor,MD_FD_VIEW_UNTRACKED,memory_order_release);
+}
+/* Positive evidence never extends to a group of high slots. Both endpoints
+ * of a copy must be ordinary files in the very same snapshot. */
+static inline int md_fd_view_payload(const struct md_fd_view *v,long nr,const uint64_t args[6]) {
+    if (nr!=SYS_read && nr!=SYS_fadvise64 && nr!=SYS_copy_file_range) return 0;
+    unsigned source=(unsigned)args[0],target=(unsigned)args[2];
+    unsigned files=(unsigned)(atomic_load_explicit(&v->descriptor,memory_order_acquire)>>32);
+    if (source>=MD_FD_EXACT_SLOTS || !(files&(1u<<source))) return 0;
+    return nr!=SYS_copy_file_range || (target<MD_FD_EXACT_SLOTS && (files&(1u<<target)));
 }
 static inline int md_fd_absent(const struct md_fd_absence *a,int fd) {
     return fd>=0 && (fd==a->source || fd==a->result || !(a->occupied & (UINT64_C(1)<<md_fd_group(fd))));

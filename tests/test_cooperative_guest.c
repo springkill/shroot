@@ -791,6 +791,56 @@ static void filter(unsigned flags) {
     assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
     assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,flags,&program));
 }
+static void regular_payload(int filtered) {
+    md_test_syscall_fn call=md_test_syscall_site(2);
+    assert(!unshare(CLONE_NEWUTS) && !sethostname("regular-view",12));
+    /* Install a proc selector on both numbers before reusing them for files. */
+    const char *name="/proc/sys/kernel/hostname";
+    int proc=open(name,O_RDONLY|O_CLOEXEC); assert(proc>=0);
+    int alias=dup(proc); assert(alias>=0);
+    assert(!close(alias) && !close(proc));
+    char a[]="/tmp/payload-a.XXXXXX",b[]="/tmp/payload-b.XXXXXX";
+    int source=mkstemp(a),target=mkstemp(b);
+    assert(source==proc && target==alias);
+    char data[128],copy[128];
+    for (unsigned i=0;i<sizeof(data);++i) data[i]=(char)i;
+    assert(write(source,data,sizeof(data))==sizeof(data) && !lseek(source,0,SEEK_SET));
+    if (filtered) {
+        struct sock_filter code[]={
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_read,0,3),
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[2])),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,17,0,1),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|EACCES),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
+        struct sock_fprog program={sizeof(code)/sizeof(*code),code};
+        assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+        assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&program));
+    }
+    struct stat st;
+    assert(!fstat(source,&st) && st.st_size==sizeof(data));
+    for (unsigned i=0;i<sizeof(data);++i) {
+        /* Discovery of a new SVC can park the task and revoke its view.
+         * Exercise a real FD observation after each site has executed. */
+        if (!(i%16)) assert(!call(source,(uintptr_t)&st,0,0,0,0,SYS_fstat));
+        int64_t offset=i;
+        if (filtered) assert(call(source,(uintptr_t)copy,17,0,0,0,SYS_read)==-EACCES);
+        assert(!call(source,0,1,POSIX_FADV_SEQUENTIAL,0,0,SYS_fadvise64));
+        assert(call(source,(uintptr_t)&copy[i],1,0,0,0,SYS_read)==1 && copy[i]==data[i]);
+        assert(call(source,(uintptr_t)&offset,target,0,1,0,SYS_copy_file_range)==1);
+        assert(offset==i+1);
+    }
+    assert(!call(source,(uintptr_t)copy,1,0,0,0,SYS_read));
+    assert(pread(target,copy,sizeof(copy),0)==sizeof(copy) && !memcmp(copy,data,sizeof(data)));
+    assert(!close(target));
+    assert(call(source,0,target,0,1,0,SYS_copy_file_range)==-EBADF);
+    assert(!close(source));
+    proc=open(name,O_RDONLY|O_CLOEXEC); assert(proc==source);
+    assert(call(proc,(uintptr_t)copy,sizeof(copy),0,0,0,SYS_read)==13);
+    assert(!memcmp(copy,"regular-view\n",13));
+    assert(!close(proc) && !unlink(a) && !unlink(b));
+    printf("PASS regular payload filtered=%d, native offsets, two endpoints and proc reuse\n",filtered);
+}
 static void native_payload(int filtered) {
     int pair[2]; assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,pair));
     if (filtered) {
@@ -2259,7 +2309,7 @@ int main(int argc,char **argv) {
         scalar_credentials(0); return 0;
     }
     if (argc==3 && !strcmp(argv[1],"--native-payload")) {
-        native_payload(atoi(argv[2])); return 0;
+        native_payload(atoi(argv[2])); regular_payload(atoi(argv[2])); return 0;
     }
     if (argc>1 && !strcmp(argv[1],"--filtered-exec")) {
         struct stat st; long result;

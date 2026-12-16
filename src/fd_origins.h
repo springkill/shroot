@@ -148,6 +148,8 @@ int md_fd_origins_native(const struct md_fd_order *,int number,struct md_fd_nati
  * slot or exposing a descriptor. An uncertain or wrapped slot cannot match. */
 int md_fd_origins_matches_native(struct md_fd_origins *,int number,const struct md_fs_anchor *);
 int md_fd_origins_native_regular(const struct md_fd_order *,int number);
+/* Exact low slots backed by plain regular files under an exclusive turn. */
+unsigned md_fd_origins_regular_view(const struct md_fd_order *);
 /* Regular data files, metadata-only anonymous pipes and proven kernel IO,
  * never virtual FIFOs or an unclassified slot. */
 int md_fd_origins_native_io(const struct md_fd_order *,int number);

@@ -104,10 +104,16 @@ def main():
                 output = suite.command([*runner, '--statistics', '--store', suite.base + '/store',
                                         '--user', '0:0', '--', '/bin/probe', '--native-payload', str(filtered)])
                 assert f'PASS native payload: filtered={filtered}' in output
+                assert f'PASS regular payload filtered={filtered}' in output
                 if args.machine_entry is not False:
                     stops = sum(int(trace) + int(notifications) for trace, notifications in re.findall(
                         r'MD_SYSCALL nr=(?:206|207) trace=(\d+) notification=(\d+)', output))
                     assert stops <= 4, ('native payload repeated interception after discovery', filtered, stops)
+                    # Discovery may briefly delegate. A confirmed observation
+                    # must let the resident caller finish the remaining IO.
+                    for nr in (63, 223, 285):
+                        delegated = sum(map(int, re.findall(rf'MD_ENTRY_SYSCALL nr={nr} calls=(\d+)', output)))
+                        assert delegated <= 32, ('regular payload repeatedly delegated', filtered, nr, delegated)
             if args.case == 'native-payload':
                 suite.report['passed'] = True
                 suite.command(['rm', '-rf', suite.base])

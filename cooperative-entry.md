@@ -950,6 +950,21 @@ uncertain, provisional, channel and typed-wrapper slots are not native authority
 regular IO additionally requires a known regular-file kind. A dup3 destination
 must also have an unambiguous selector observation.
 
+A proc selector can still match a descriptor number after its original file
+was closed. The filesystem worker can publish a mask of the first 32 slots
+backed by plain regular files under the same exclusive turn. The resident
+caller may use it for `read`, `fadvise64` and `copy_file_range` after evaluating
+guest policy and the original interception route. A copy requires both
+endpoints in the same mask. The kernel performs the actual operation including
+offset changes, argument validation and signal handling. The mask carries no
+result, mutable file state or permission to act on a range of higher slots.
+
+An active loan or a shared table prevents this publication. Native offers
+exclude a closing descriptor and grant no mask for duplication. A new file
+can enter the mask only after successful publication and release of custody.
+The mask expires with the descriptor view, including on a new owner request,
+task stop, borrowed execution or publication of an absence proof.
+
 Close and duplication start at the task owner unless the resident caller saw the
 filesystem worker issue the source FD or holds its native lease. Sixteen
 tagged groups of 64 recent worker-issued slots select the destination.
