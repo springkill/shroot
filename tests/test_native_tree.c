@@ -303,6 +303,31 @@ static void descriptors(const char *path) {
     md_inode_store_close(s);
     puts("PASS trusted metadata import pins inherited child owners");
 }
+static void pending_owner(const char *path) {
+    struct md_inode_store *s=open_store(path,1),*peer=open_store(path,0);
+    struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000);
+    peer->identity=&root;
+    s->identity=&user;
+    int top=md_inode_open(peer,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(top>=0);
+    assert(!md_inode_import_metadata(peer,top,0,0,0755) && !close(top));
+    assert(!md_inode_mkdir(peer,-1,"/parent",0777));
+    for (int plain=0;plain<2;++plain) {
+        owner(peer,"/parent",1000,1000,0);
+        struct md_inode_birth *birth=NULL;
+        unsigned mode=plain ? 0600 : 0;
+        int pin=md_inode_plan_open(s,-1,"/parent/new",O_CREAT|O_EXCL|O_RDWR,mode,0,
+            &(struct md_open_completion){0},1,&birth);
+        assert(pin>=0 && birth && native(peer,"/parent"));
+        owner(peer,"/parent",2000,2000,0);
+        assert(!md_inode_birth_commit(&birth) && !birth);
+        struct stat st=attributes(peer,"/parent/new",0);
+        assert(st.st_uid==1000 && st.st_gid==1000 && (st.st_mode&07777)==mode);
+        assert(!md_inode_fstat_origin(s,pin,&st,1) && st.st_uid==1000 && st.st_gid==1000);
+        assert(!md_inode_unlink(peer,-1,"/parent/new",0) && !close(pin));
+    }
+    audit(s); md_inode_store_close(s); md_inode_store_close(peer);
+    puts("PASS pending native births retain their creator across peer parent ownership changes");
+}
 static int change_mode(struct md_inode_store *s,int fd,const char *path,unsigned mode) {
     struct md_fs_request q={.operation=MD_FS_CHMOD,.directory={fd,-1},.path={path,NULL},.mode=mode};
     return md_inode_metadata(s,&q);
@@ -1081,6 +1106,7 @@ int main(int argc,char **argv) {
     test_format(store,sizeof(store),"%s/trees",argv[1]); trees(store);
     test_format(store,sizeof(store),"%s/ownership",argv[1]); ownership(store);
     test_format(store,sizeof(store),"%s/descriptors",argv[1]); descriptors(store);
+    test_format(store,sizeof(store),"%s/pending-owner",argv[1]); pending_owner(store);
     test_format(store,sizeof(store),"%s/births",argv[1]); births(store);
     test_format(store,sizeof(store),"%s/reserved",argv[1]); reserved_births(store);
     test_format(store,sizeof(store),"%s/attributes",argv[1]); catalogue_attributes(store);

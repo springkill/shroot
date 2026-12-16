@@ -315,6 +315,21 @@ static int catalogue_birth(struct md_inode_birth **owner) {
 struct md_inode_store *md_inode_birth_store(const struct md_inode_birth *birth) {
     return birth ? birth->store : NULL;
 }
+/* The caller's open separates preparation from publication. A directory
+ * ownership change pins existing children but cannot see a private birth.
+ * Preserve that child's original owner before the final name becomes visible. */
+static int birth_owner(const struct md_inode_birth *birth,const struct mdi_node *parent,int directory) {
+    struct mdi_native_owner from,to;
+    mdi_leaf_inherited(&birth->parent,&from);
+    mdi_leaf_inherited(parent,&to);
+    if (from.uid==to.uid && from.gid==to.gid) return 0;
+    int fd=openat(directory,birth->stage,O_PATH|O_NOFOLLOW|O_CLOEXEC);
+    if (fd<0) return -errno;
+    int r=mdi_native_record_prepare(fd,&from);
+    if (r==1) r=mdi_native_record_select(fd,!birth->store->lifetime->temporary);
+    close(fd);
+    return r;
+}
 int md_inode_birth_commit(struct md_inode_birth **owner) {
     if (!owner || !*owner) return -EINVAL;
     struct md_inode_birth *birth=*owner;
@@ -352,7 +367,8 @@ int md_inode_birth_commit(struct md_inode_birth **owner) {
     if (!r) r=leaf_path(target,initial->backing,birth->name);
     if (!r) {
         int births=birth_directory(birth);
-        r=births<0 ? births : (int)md_host_rename(births,birth->stage,s->objects,target,RENAME_NOREPLACE);
+        r=births<0 ? births : birth_owner(birth,&parent,births);
+        if (!r) r=(int)md_host_rename(births,birth->stage,s->objects,target,RENAME_NOREPLACE);
         if (!r) committed=1;
     }
     /* The new name's descriptors resolve through the parent this commit proved. */
