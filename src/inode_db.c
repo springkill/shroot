@@ -907,6 +907,7 @@ void md_inode_store_close(struct md_inode_store *s) {
     md_inode_watch_close(s);
     mdi_fifo_close(s);
     mdi_publication_close(s);
+    mdi_reserve_birth_close(s);
     for (unsigned i = 0; i < MDI_QUERY_COUNT; i++) sqlite3_finalize(s->queries[i]);
     if (s->db) {
         /* The last WAL connection checkpoints and removes its sidecars. Keep

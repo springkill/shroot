@@ -189,6 +189,44 @@ static void reserve_failures(const char *path) {
     md_inode_store_close(s);
     puts("PASS reserve failures, batched directory sync, clean directory watch events and exclusive orphan cleanup");
 }
+static void planned_inventory(const char *path) {
+    struct md_inode_store *s;
+    assert(!md_inode_store_open(path,1,&s));
+    s->identity=&identity;
+    int top=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0);
+    assert(top>=0 && !md_inode_import_metadata(s,top,0,0,0755) && !close(top));
+    const int flags=O_CREAT|O_EXCL|O_RDWR;
+    struct md_inode_birth *birth=NULL;
+    fail_fd=s->objects;
+    int prior=failures;
+    assert(md_inode_plan_open(s,-1,"lost",flags,0,0,&(struct md_open_completion){0},1,&birth)==-EIO);
+    assert(!birth && failures==prior+1);
+    fail_fd=-1;
+    struct stat st; assert(md_inode_stat(s,-1,"lost",0,&st)==-ENOENT);
+    assert(!scalar(s,"SELECT count(*) FROM allocation_reserve"));
+    md_inode_store_close(s);
+    pid_t pid=fork(); assert(pid>=0);
+    if (!pid) {
+        assert(!md_inode_store_open(path,0,&s));
+        s->identity=&identity;
+        int fd=md_inode_plan_open(s,-1,"kept",flags|O_DSYNC,0,0,&(struct md_open_completion){0},1,&birth);
+        assert(fd>=0 && !md_inode_birth_commit(&birth) && !close(fd));
+        fd=md_inode_plan_open(s,-1,"lost",flags,0,0,&(struct md_open_completion){0},1,&birth);
+        assert(fd>=0 && birth);
+        /* Kill the owner with one open plan and another unused private body. */
+        kill(getpid(),SIGKILL); _exit(97);
+    }
+    int status;
+    assert(waitpid(pid,&status,0)==pid && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+    assert(!md_inode_store_open_exclusive(path,&s)); s->identity=&identity;
+    struct md_inode_audit a;
+    assert(!md_inode_audit(s,&a) && !a.untracked && a.names==1);
+    assert(!md_inode_stat(s,-1,"kept",0,&st) && !(st.st_mode&07777));
+    assert(md_inode_stat(s,-1,"lost",0,&st)==-ENOENT);
+    assert(!scalar(s,"SELECT count(*) FROM allocation_reserve"));
+    md_inode_store_close(s);
+    puts("PASS planned catalogue births propagate directory sync failures and survive killed owners without reusing pending pins");
+}
 static void watch_names(struct md_inode_store *s,int reader,int wd,const char *const *names,unsigned count) {
     assert(!md_inode_watch_pump(s));
     char events[4096]; ssize_t size=md_inode_watch_read(s,reader,events,sizeof(events),NULL,NULL);
@@ -441,6 +479,7 @@ int main(int argc,char **argv) {
     snprintf(path,sizeof(path),"%s/barriers",argv[1]); barriers(path);
     snprintf(path,sizeof(path),"%s/batch",argv[1]); publication_batch(path);
     snprintf(path,sizeof(path),"%s/reserve",argv[1]); reserve_failures(path);
+    snprintf(path,sizeof(path),"%s/planned",argv[1]); planned_inventory(path);
     snprintf(path,sizeof(path),"%s/inventory",argv[1]); inventory(path);
     snprintf(path,sizeof(path),"%s/lost",argv[1]); recovery(path,0);
     snprintf(path,sizeof(path),"%s/durable",argv[1]); recovery(path,1);

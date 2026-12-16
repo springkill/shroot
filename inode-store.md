@@ -342,8 +342,13 @@ births stay in the backing root. Interrupted preparation leaves only an untracke
 entry for existing maintenance to collect, never a visible file with incomplete
 permissions. Audit reports staged entries as untracked; exclusive maintenance
 discards them.
-These creates also need no SQL writes. Parents with default ACLs or physical
-permissions still use the catalogue allocator.
+Native creation needs no SQL writes. A planned exclusive regular-file open
+with effective mode `0000` can use a catalogue backing directly when the
+parent is already catalogued, has virtual permissions and no default ACL,
+and the store is persistent and outside an overlay. These files otherwise
+need explicit metadata at creation and a separate durable move on hardlink
+or replacement of a catalogue entry. A native parent keeps native children.
+Default ACLs and physical permissions retain their existing creation policy.
 
 ### Native Directory Trees
 
@@ -840,7 +845,19 @@ independent of OCI parsing and launch-local directory attachments.
   change is needed. Creation, copy-up and overlay publication promote that
   sole snapshot under its retained exclusive store gate. Nested read snapshots
   cannot promote. No pathname is re-resolved and no mutation is replayed.
-- Catalogue-backed guest regular-file creation consumes the store's existing reserve first.
+- A planned mode-zero catalogue birth takes a fresh, single-use backing from
+  its connection. The first request provisions one file. Repeated depletion
+  doubles the batch up to 32. Each empty file is synced and the batch shares
+  one directory sync. Claiming refreshes the timestamps. The real opener
+  receives an O_PATH pin before publication, so these files never enter
+  reusable SQL inventory. The caller may hold a pin past a failed operation.
+  The commit checks the parent, destination and pinned identity and records
+  the logical owner and mode together with the new name. An active watcher
+  requires a move to a fresh backing ID and another directory sync to keep
+  preparation events private. Discard removes the unpublished file. Closing
+  the last connection reference removes unused files. After owner death
+  exclusive maintenance collects any untracked bodies.
+- Ordinary catalogue allocation consumes the store's existing reserve first.
   On depletion a connection starts with two backings and doubles successive refills up
   to 32, keeping cold creation inexpensive without a separate bulk-write path.
   All backing files and their containing directory are synced before inventory

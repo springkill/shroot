@@ -1048,19 +1048,24 @@ The owned sequence is:
 2. The caller opens that pinned object in its own file table. `EMFILE` precedes
    publication. The prepared FD-origin update includes provisional custody,
    including the application's actual CLOEXEC flag.
-3. Revalidate the parent, mount/storage write policy and destination, then
-   publish with `RENAME_NOREPLACE`. A native parent has only physical names,
+3. Revalidate the parent, mount/storage write policy and destination. A
+   native birth publishes with `RENAME_NOREPLACE`. A native parent has only physical names,
    so that rename also checks occupancy. Its identity and location can be
    reused only under an uninterrupted store gate with no intervening
    directory invalidation. Catalogue parents require a separate
-   catalogue check. Only this commit makes the FD returnable.
+   catalogue check. A catalogue birth publishes the logical name in the
+   namespace transaction. An exclusive mode-zero regular file can take a
+   [fresh catalogue backing](inode-store.md) whose file and directory entries
+   are already durable. Its identity is rechecked before registration. If a
+   watch is active at commit the backing still moves to a fresh ID.
+   Only this commit makes the FD returnable.
    The watch owner translates the hidden move to CREATE/OPEN exactly once.
 
 Ordinary implicit-metadata births use `mknodat(S_IFREG)` followed by an O_PATH
 pin. Preparation opens no data description and needs only one spare worker FD;
 the guest still owns the real data open. A denied/unsupported regular-file
 mknodat leaves no name and uses the existing prepare/open path. Exceptional
-ownership, ACLs and catalogue directories retain that path. Failure to capture
+ownership, ACLs and other catalogue births retain that path. Failure to capture
 the pin removes the hidden name before returning the original error; a cleanup
 failure is reported without retry. Conflicts never remove another creator's file.
 
