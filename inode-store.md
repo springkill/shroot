@@ -863,6 +863,11 @@ independent of OCI parsing and launch-local directory attachments.
   preparation events private. Discard removes the unpublished file. Closing
   the last connection reference removes unused files. After owner death
   exclusive maintenance collects any untracked bodies.
+- When provisioning either reserve, a connection uses a random four-hex-digit
+  prefix for its new backing names. Each body has another 112 independent
+  random bits. This keeps related inserts close in the object and backing
+  indexes. Exclusive creation and catalogue constraints still enforce uniqueness.
+  No reader or claimant relies on the prefix, including after reopen.
 - Ordinary catalogue allocation consumes the store's existing reserve first.
   On depletion a connection starts with two backings and doubles successive refills up
   to 32, keeping cold creation inexpensive without a separate bulk-write path.

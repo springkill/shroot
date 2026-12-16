@@ -163,6 +163,9 @@ static void reserve_failures(const char *path) {
         assert(!scalar(s,"SELECT count(*) FROM allocation_reserve"));
         ++batches; assert(stats.sync_directory.calls==batches);
     }
+    /* Several refills use the same index range without sharing identities. */
+    assert(scalar(s,"SELECT count(DISTINCT substr(backing,1,4)) FROM objects WHERE kind=32768")==1);
+    assert(scalar(s,"SELECT count(DISTINCT backing) FROM objects WHERE kind=32768")== (int)names);
     int reader=md_inode_watch_create(s,IN_NONBLOCK); assert(reader>=0);
     int root=md_inode_open(s,-1,"/",O_PATH|O_DIRECTORY,0); assert(root>=0);
     int wd=md_inode_watch_add(s,reader,root,IN_ALL_EVENTS); assert(wd>0);
