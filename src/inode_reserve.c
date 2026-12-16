@@ -22,11 +22,22 @@ static int fresh_take(struct md_inode_store *s,const char id[33]) {
     }
     return 0;
 }
+/* Object and backing indexes use the full random name. Group a connection's
+ * refills on nearby index pages, keeping 112 fresh random bits per body.
+ * The prefix conveys no ownership. Other connections may claim inventory,
+ * and exclusive creation still detects a collision before publication. */
+static int reserve_id(struct md_inode_store *s,char id[33]) {
+    int r=mdi_random_id(id);
+    if (r) return r;
+    if (!s->reserve_prefix[0]) memcpy(s->reserve_prefix,id,sizeof(s->reserve_prefix));
+    else memcpy(id,s->reserve_prefix,sizeof(s->reserve_prefix));
+    return !strcmp(id,MDI_ROOT) || !strcmp(id,MDI_BIRTHS) ? -EEXIST : 0;
+}
 static int provision(struct md_inode_store *s,mode_t kind,char ids[][33],unsigned target,unsigned *ready) {
     int r=0;
     unsigned count=0;
     for (;count<target && !r;++count) {
-        r=mdi_random_id(ids[count]);
+        r=reserve_id(s,ids[count]);
         int fd=-1;
         if (!r && kind==S_IFDIR) {
             if (mkdirat(s->objects,ids[count],0700)) r=-errno;

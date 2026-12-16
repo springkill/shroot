@@ -108,6 +108,7 @@ struct md_inode_store {
     int sync_requested;
     unsigned directory_sync_batch;
     unsigned reserve_batch, directory_reserve_batch, symlink_reserve_batch;
+    char reserve_prefix[4];
     struct mdi_birth_reserve *birth_reserve;
     /* Inventory refilled by this connection; it is known to be pristine. */
     char reserve_fresh[MDI_RESERVE_FRESH][33];

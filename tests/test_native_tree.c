@@ -419,6 +419,8 @@ static void reserved_births(const char *path) {
     }
     assert(stats.sync_directory.calls>barriers && stats.sync_directory.calls-barriers<8);
     assert(!scalar(s,"SELECT count(*) FROM allocation_reserve WHERE kind=32768"));
+    assert(scalar(s,"SELECT count(DISTINCT substr(backing,1,4)) FROM objects WHERE kind=32768")==1);
+    assert(scalar(s,"SELECT count(DISTINCT backing) FROM objects WHERE kind=32768")==36);
     /* A new watcher between prepare and commit requires the publication move. */
     fd=protected_plan(s,"/seen",&a,0);
     int watch=md_inode_watch_create(peer,IN_NONBLOCK);
