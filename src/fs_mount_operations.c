@@ -676,6 +676,17 @@ static void native(struct md_filesystem *fs, const struct md_fs_request *q,
     }
     if (r) out->error = r;
 }
+static int local_directory_scope(const struct md_filesystem *fs,const struct md_fs_request *q) {
+    /* The retained base directory is the exact starting point of the
+     * scoped inode walk. Keep resolve intact, including during symlink
+     * expansion. A covering mount still returns to the view walker. */
+    const struct md_fs_anchor *p=q->origin[0];
+    return q->operation==MD_FS_OPEN && q->resolve==RESOLVE_BENEATH
+        && (q->flags&(O_PATH|O_DIRECTORY))==(O_PATH|O_DIRECTORY)
+        && q->path[0] && *q->path[0] && q->path[0][0]!='/'
+        && fs->mounts && p && p->mount==&fs->mounts->base && !p->child
+        && p->kind==S_IFDIR && q->directory[0]==p->fd;
+}
 static int local_inode_view(struct md_filesystem *fs,const struct md_fs_request *q,
         struct mdi_fd_observation *observed) {
     /* Temporary-file support belongs to the selected filesystem. The inode
@@ -683,7 +694,7 @@ static int local_inode_view(struct md_filesystem *fs,const struct md_fs_request 
     if (q->operation==MD_FS_OPEN && !(q->flags&O_PATH) && (q->flags&MD_O_TMPFILE_BIT)) return 0;
     /* View object IDs are not inode-store IDs, even without a path crossing. */
     if (q->operation==MD_FS_OPEN_OBJECT && md_mount_namespace_attached(fs->mounts)) return 0;
-    if (fs->native_root || q->resolve || (fs->mounts
+    if (fs->native_root || (q->resolve && !local_directory_scope(fs,q)) || (fs->mounts
             && (fs->mounts->root!=&fs->mounts->base || fs->mounts->base.source>=0))) return 0;
     if (md_view_policy_walk(fs,q)) return 0;
     for (unsigned i=0;i<2;++i) {

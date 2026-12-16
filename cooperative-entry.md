@@ -1148,6 +1148,11 @@ mount paths explicitly admit plans; typed providers do not inherit that
 capability implicitly.
 Openat2 captures and validates the exact known open_how structure, including
 BENEATH/IN_ROOT/symlink restrictions; extended sizes retain the original decoder.
+For a relative O_PATH directory open with RESOLVE_BENEATH alone, the base
+inode walker can start at the retained directory in the current mount view.
+It applies the original scope to every component and symlink expansion. A
+mount crossing returns to the view walker before opening the endpoint. Other
+resolution flags and unverified or foreign origins use the view walker.
 O_PATH symlink endpoints also retain their existing route.
 
 #### Deferred Opens

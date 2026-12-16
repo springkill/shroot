@@ -524,7 +524,36 @@ static void object_queries(void) {
     reap(child);
     puts("PASS object queries: immutable schema, mutable owner, copy faults, close/reuse and policy admission");
 }
+static void scoped_directory_flags(void) {
+    char path[]="/tmp/dir-scope.XXXXXX";
+    assert(mkdtemp(path));
+    int base=open(path,O_PATH|O_DIRECTORY|O_CLOEXEC);
+    assert(base>=0 && !mkdirat(base,"sub",0700));
+    assert(!symlinkat("sub",base,"alias") && !symlinkat("../..",base,"out"));
+    struct stat expected;
+    assert(!fstatat(base,"sub",&expected,AT_SYMLINK_NOFOLLOW));
+    struct open_how how={.flags=O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC,.resolve=RESOLVE_BENEATH};
+    const char *names[]={"sub","./sub","sub/../sub","alias/."};
+    for (unsigned i=0;i<sizeof(names)/sizeof(*names);i++) {
+        int fd=syscall(SYS_openat2,base,names[i],&how,sizeof(how));
+        struct stat st;
+        assert(fd>=0 && !fstat(fd,&st) && S_ISDIR(st.st_mode));
+        assert(expected.st_dev==st.st_dev && expected.st_ino==st.st_ino);
+        assert(fcntl(fd,F_GETFD)==FD_CLOEXEC);
+        long flags=fcntl(fd,F_GETFL);
+        assert(flags>=0 && (flags&(O_PATH|O_DIRECTORY))==(O_PATH|O_DIRECTORY));
+        assert(!close(fd));
+    }
+    assert(syscall(SYS_openat2,base,"..",&how,sizeof(how))==-1 && errno==EXDEV);
+    assert(syscall(SYS_openat2,base,"out/.",&how,sizeof(how))==-1 && errno==EXDEV);
+    assert(syscall(SYS_openat2,base,"/sub",&how,sizeof(how))==-1 && errno==EXDEV);
+    how.resolve|=RESOLVE_NO_SYMLINKS;
+    assert(syscall(SYS_openat2,base,"alias/.",&how,sizeof(how))==-1 && errno==ELOOP);
+    assert(!unlinkat(base,"out",0) && !unlinkat(base,"alias",0));
+    assert(!unlinkat(base,"sub",AT_REMOVEDIR) && !close(base) && !rmdir(path));
+}
 static void directory_flags(void) {
+    scoped_directory_flags();
     for (unsigned i=0;i<128;++i) {
         int flags=i&1 ? FD_CLOEXEC : 0;
         int fd=open("/tmp",O_RDONLY|O_DIRECTORY|(flags ? O_CLOEXEC : 0));
